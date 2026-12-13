@@ -423,3 +423,153 @@ test("programmatic query/runAction enforce authorize and publish", async () => {
   assert.ok(server.hasLive("tasks") && server.hasAction("createTask"));
   await server.close();
 });
+
+/* ---------------- fix 4: edge auto-publish + bootSeq ---------------- */
+
+function edgeHook() {
+  const published: { query: string; args: unknown; data: unknown; seq: number }[] = [];
+  return {
+    published,
+    snapshotUrlTemplate: "https://cdn.example/edge/latest/{query}?args={args}",
+    publish(query: string, args: unknown, data: unknown, opts: { seq: number }) {
+      published.push({ query, args, data: JSON.parse(JSON.stringify(data)), seq: opts.seq });
+      return { hash: `hash-${opts.seq}`, url: `/edge/hash-${opts.seq}` };
+    },
+  };
+}
+
+test("fix4: public query auto-publishes on seed, action and publish(); seq only on change", async () => {
+  const hook = edgeHook();
+  const state = { n: 1 };
+  const server = createRestlessServer({ edge: hook });
+  server.live("board", () => ({ n: state.n }), { public: true, publicArgs: [{}] });
+  server.live("private", () => ({ secret: true }));
+  server.action("bump", () => { state.n++; return state.n; });
+  try {
+    // Seeded by publicArgs (async registration refresh).
+    const seeded = await server.publishEdge("board", {});
+    assert.strictEqual(seeded?.seq, 1);
+    assert.deepStrictEqual(seeded?.data, { n: 1 });
+    assert.strictEqual(hook.published.length, 1);
+
+    // No change -> no republish, same seq.
+    await server.publish();
+    assert.strictEqual(hook.published.length, 1);
+    assert.strictEqual(server.edgeSnapshot("board", {})?.seq, 1);
+
+    // Action change -> auto-publish before runAction resolves.
+    await server.runAction("bump", {});
+    assert.strictEqual(hook.published.length, 2);
+    assert.deepStrictEqual(hook.published[1], { query: "board", args: {}, data: { n: 2 }, seq: 2 });
+
+    // External change + publish() with zero subscribers -> updated.
+    state.n = 5;
+    await server.publish("board");
+    assert.strictEqual(hook.published.length, 3);
+    assert.strictEqual(server.edgeSnapshot("board", {})?.seq, 3);
+    assert.deepStrictEqual(server.edgeSnapshot("board", {})?.data, { n: 5 });
+
+    // Non-public queries never reach the edge.
+    assert.strictEqual(await server.publishEdge("private", {}), undefined);
+    assert.ok(hook.published.every((p) => p.query === "board"));
+  } finally {
+    await server.close();
+  }
+});
+
+test("fix4: welcome advertises edgeSnapshotUrl only when edge configured; bootSeq gets diff catchup", async () => {
+  const hook = edgeHook();
+  const state = { items: ["a"] as string[] };
+  const server = createRestlessServer({ edge: hook });
+  server.live("board", () => ({ items: [...state.items] }), { public: true });
+  server.action("add", (args: { item: string }) => { state.items.push(args.item); return state.items.length; });
+  await withServer(server, async (url) => {
+    const boot = await server.publishEdge("board", {});
+    assert.strictEqual(boot?.seq, 1);
+    await server.runAction("add", { item: "b" });
+    await server.runAction("add", { item: "c" });
+    assert.strictEqual(server.edgeSnapshot("board", {})?.seq, 3);
+
+    // Client that booted from seq 1: welcome advertises the template,
+    // subscribe answers a diff (not snapshot) landing exactly current.
+    const raw = new Raw(url);
+    await raw.open();
+    const welcome = await raw.hello();
+    assert.strictEqual(welcome.type, "welcome");
+    assert.strictEqual(
+      welcome.type === "welcome" ? welcome.edgeSnapshotUrl : undefined,
+      "https://cdn.example/edge/latest/{query}?args={args}",
+    );
+    raw.send({ type: "subscribe", id: "s1", query: "board", args: {}, bootSeq: 1 });
+    const reply = await raw.waitFor((f) => f.type === "diff" || f.type === "snapshot", "boot reply");
+    assert.strictEqual(reply.type, "diff", "bootSeq catchup must be a diff, not a snapshot");
+    const caughtUp = applyPatch({ items: ["a"] }, reply.type === "diff" ? reply.patch : []);
+    assert.deepStrictEqual(caughtUp, { items: ["a", "b", "c"] });
+
+    // Already-current bootSeq: empty diff, still exact.
+    raw.send({ type: "subscribe", id: "s2", query: "board", args: {}, bootSeq: 3 });
+    const current = await raw.waitFor(
+      (f) => (f.type === "diff" || f.type === "snapshot") && "id" in f && f.id === "s2",
+      "current boot reply",
+    );
+    assert.strictEqual(current.type, "diff");
+    assert.deepStrictEqual(current.type === "diff" ? current.patch : null, []);
+
+    // Unknown/evicted bootSeq: honest fallback to a full snapshot.
+    raw.send({ type: "subscribe", id: "s3", query: "board", args: {}, bootSeq: 999 });
+    const fallback = await raw.waitFor(
+      (f) => (f.type === "diff" || f.type === "snapshot") && "id" in f && f.id === "s3",
+      "fallback reply",
+    );
+    assert.strictEqual(fallback.type, "snapshot");
+    assert.deepStrictEqual(fallback.type === "snapshot" ? fallback.data : null, { items: ["a", "b", "c"] });
+    raw.close();
+  });
+
+  // No edge configured: welcome shape unchanged (no extra field).
+  const plain = createRestlessServer();
+  plain.live("board", () => ({}), { public: true });
+  await withServer(plain, async (url) => {
+    const raw = new Raw(url);
+    await raw.open();
+    const welcome = await raw.hello();
+    assert.deepStrictEqual(Object.keys(welcome).sort(), ["resumed", "seq", "sessionId", "type"]);
+    raw.close();
+  });
+});
+
+test("fix4: authorize rejecting anonymous ctx publishes nothing to edge", async () => {
+  const hook = edgeHook();
+  const server = createRestlessServer({ edge: hook });
+  server.live("board", () => ({ n: 1 }), {
+    public: true,
+    authorize: (ctx) => ctx.user !== null,
+  });
+  try {
+    assert.strictEqual(await server.publishEdge("board", {}), undefined);
+    assert.strictEqual(hook.published.length, 0);
+    assert.strictEqual(server.edgeSnapshot("board", {}), undefined);
+  } finally {
+    await server.close();
+  }
+});
+
+test("fix4: edge hook failure does not break actions; publishEdge surfaces it", async () => {
+  const state = { n: 0 };
+  const server = createRestlessServer({
+    edge: {
+      snapshotUrlTemplate: "https://cdn.example/edge/latest/{query}?args={args}",
+      publish() { throw new Error("cdn down"); },
+    },
+  });
+  server.live("board", () => ({ n: state.n }), { public: true, publicArgs: [{}] });
+  server.action("bump", () => ++state.n);
+  try {
+    await assert.rejects(server.publishEdge("board", {}), /cdn down/);
+    const result = await server.runAction("bump", {});
+    assert.strictEqual(result, 1, "action still succeeds");
+    assert.ok(server.lastEdgeError instanceof Error);
+  } finally {
+    await server.close();
+  }
+});

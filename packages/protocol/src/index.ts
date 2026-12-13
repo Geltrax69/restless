@@ -5,14 +5,6 @@
  * (welcome / snapshot / diff / ack) carries a monotonically increasing
  * per-session `seq`; error and pong frames do not consume a seq.
  *
- * Additive v1 extensions (negotiated in `hello.capabilities`, absent
- * for old peers): piggybacked subscriptions + snapshots inside the
- * first `welcome` frame (cold start in one round trip), `batch`
- * frames coalescing a burst of data frames, `compressed` frames
- * (zlib + base64) for large payloads, bulk diffs replaced by
- * snapshots, and a server-wide monotonic `rev` on data frames used
- * to reconcile an HTTP snapshot bootstrap against the live stream.
- *
  * The diff/patch format is our own JSON-patch-like format (the general
  * idea of shipping structural diffs instead of whole documents is
  * borrowed from CRDT / OT systems; the code here is from scratch).
@@ -258,65 +250,24 @@ function applyOp(root: unknown, op: PatchOp): unknown {
 /* Frames                                                              */
 /* ------------------------------------------------------------------ */
 
-/** One subscription piggybacked on `hello` (cold start, issue #15). */
-export interface PiggybackSubscription {
-  id: string;
-  query: string;
-  args: unknown;
-}
-
-/**
- * Optional features a client offers in `hello`. Absent (old client)
- * means: no piggyback snapshots in welcome, no batch/compressed
- * frames, no bulk-snapshot substitution, no `rev` fields — the wire
- * is byte-for-byte the original v1 shapes.
- */
-export interface ClientCapabilities {
-  /** Client accepts snapshots/errors inside the welcome frame. */
-  piggyback?: boolean;
-  /** Client accepts `batch` frames. */
-  batch?: boolean;
-  /** Client accepts `compressed` frames with this encoding. */
-  compression?: boolean | "zlib";
-  /** Client accepts a snapshot in place of a bulk diff. */
-  bulkSnapshot?: boolean;
-  /** Requested diff-coalescing window (ms); server clamps it. */
-  batchWindowMs?: number;
-}
-
-/** What the server actually enabled for this session (in `welcome`). */
-export interface NegotiatedCapabilities {
-  piggyback: boolean;
-  batch: boolean;
-  compression: "zlib" | null;
-  bulkSnapshot: boolean;
-  /** Effective coalescing window in ms (0 = same-turn coalescing). */
-  batchWindowMs: number;
-  compressionThresholdBytes: number;
-  bulkSnapshotRatio: number;
-}
-
 export interface HelloFrame {
   type: "hello";
   protocol: number;
   token?: string;
   sessionId?: string;
   lastSeq?: number;
-  /**
-   * Opaque resume token issued in a previous `welcome`. Equivalent
-   * to `sessionId` for resume; clients send both so old servers
-   * (which ignore the token) still resume via `sessionId`.
-   */
-  resumeToken?: string;
-  /** Subscriptions to establish during hello; snapshots ride welcome. */
-  subscriptions?: PiggybackSubscription[];
-  capabilities?: ClientCapabilities;
 }
 export interface SubscribeFrame {
   type: "subscribe";
   id: string;
   query: string;
   args: unknown;
+  /**
+   * Additive (fix 4): publisher seq of an edge snapshot the client
+   * already booted from. When the server still holds that state it
+   * answers with a diff from it instead of a full snapshot.
+   */
+  bootSeq?: number;
 }
 export interface UnsubscribeFrame {
   type: "unsubscribe";
@@ -340,20 +291,14 @@ export interface WelcomeFrame {
   sessionId: string;
   seq: number;
   resumed: boolean;
-  /** Present only when the hello negotiated capabilities/piggyback. */
-  resumeToken?: string;
-  capabilities?: NegotiatedCapabilities;
   /**
-   * Snapshots for piggybacked subscriptions, in the first server
-   * frame. Each carries its own `seq` (<= welcome.seq) and is also
-   * in the resume buffer. On a resumed session, subscriptions that
-   * already existed unchanged get no snapshot (replay covers them).
+   * Additive (fix 4): edge snapshot URL template for public queries,
+   * e.g. "https://cdn.example/edge/latest/{query}?args={args}".
+   * Clients substitute {query}/{args} (URI-encoded) to boot a replica
+   * from the CDN before/alongside subscribing. Absent when the server
+   * has no edge publisher configured.
    */
-  snapshots?: SnapshotFrame[];
-  /** Per-subscription failures for piggybacked subscriptions. */
-  subscriptionErrors?: ErrorFrame[];
-  /** Highest `rev` among `snapshots`, when negotiated. */
-  rev?: number;
+  edgeSnapshotUrl?: string;
 }
 export interface SnapshotFrame {
   type: "snapshot";
@@ -362,22 +307,18 @@ export interface SnapshotFrame {
   args: unknown;
   data: unknown;
   seq: number;
-  /** Server-wide monotonic revision (negotiated sessions only). */
-  rev?: number;
 }
 export interface DiffFrame {
   type: "diff";
   id: string;
   seq: number;
   patch: PatchOp[];
-  rev?: number;
 }
 export interface AckFrame {
   type: "ack";
   id: string;
   result: unknown;
   seq: number;
-  rev?: number;
 }
 export interface ErrorFrame {
   type: "error";
@@ -389,106 +330,9 @@ export interface PongFrame {
   type: "pong";
   t: number;
 }
-/**
- * A coalesced burst of data frames (snapshot/diff/ack only, in seq
- * order, never nested). `seq` is the highest inner seq. Clients
- * apply every inner frame, then emit once per affected subscription.
- */
-export interface BatchFrame {
-  type: "batch";
-  seq: number;
-  frames: (SnapshotFrame | DiffFrame | AckFrame)[];
-}
-/**
- * One data frame (welcome/batch/snapshot/diff/ack) zlib-compressed
- * (RFC 1950) and base64-encoded. `seq` equals the inner frame's seq.
- * Only sent to clients that negotiated `compression: "zlib"`, only
- * above the server threshold, and only when actually smaller.
- */
-export interface CompressedFrame {
-  type: "compressed";
-  seq: number;
-  encoding: "zlib";
-  data: string;
-}
-export type ServerFrame =
-  | WelcomeFrame | SnapshotFrame | DiffFrame | AckFrame
-  | ErrorFrame | PongFrame | BatchFrame | CompressedFrame;
+export type ServerFrame = WelcomeFrame | SnapshotFrame | DiffFrame | AckFrame | ErrorFrame | PongFrame;
 
 export type Frame = ClientFrame | ServerFrame;
-
-/* ------------------------------------------------------------------ */
-/* HTTP snapshot bootstrap (cold start, issue #15)                     */
-/* ------------------------------------------------------------------ */
-
-/**
- * POST <path>/bootstrap with this body (token may instead be an
- * `Authorization: Bearer …` header). The response snapshots carry a
- * server-wide `rev`; the client renders them immediately and then
- * reconciles against the WebSocket stream by `rev` — a bootstrap
- * snapshot older than state already applied from the socket is
- * discarded, and socket state older than the bootstrap snapshot is
- * held (not rendered) until a newer frame arrives, so neither path
- * can overwrite newer state with stale state.
- */
-export interface BootstrapRequest {
-  token?: string;
-  subscriptions: PiggybackSubscription[];
-}
-export interface BootstrapSnapshot {
-  id: string;
-  query: string;
-  args: unknown;
-  data: unknown;
-  rev: number;
-}
-export interface BootstrapResponse {
-  type: "bootstrap";
-  /** Highest snapshot rev in this response (0 when none). */
-  rev: number;
-  snapshots: BootstrapSnapshot[];
-  errors: ErrorFrame[];
-}
-
-/* ------------------------------------------------------------------ */
-/* Base64 (for compressed frames; no Buffer/atob dependency)           */
-/* ------------------------------------------------------------------ */
-
-const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const B64_REV: Record<string, number> = {};
-for (let i = 0; i < B64.length; i++) B64_REV[B64[i]] = i;
-
-export function encodeBase64(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i];
-    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-    out += B64[a >> 2] + B64[((a & 3) << 4) | (b >> 4)];
-    out += i + 1 < bytes.length ? B64[((b & 15) << 2) | (c >> 6)] : "=";
-    out += i + 2 < bytes.length ? B64[c & 63] : "=";
-  }
-  return out;
-}
-
-export function decodeBase64(text: string): Uint8Array {
-  const clean = text.replace(/\s+/g, "");
-  if (clean.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(clean)) {
-    throw new RestlessError("bad_request", "invalid base64");
-  }
-  const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
-  const out = new Uint8Array((clean.length / 4) * 3 - pad);
-  let o = 0;
-  for (let i = 0; i < clean.length; i += 4) {
-    const n =
-      (B64_REV[clean[i]] << 18) | (B64_REV[clean[i + 1]] << 12) |
-      ((B64_REV[clean[i + 2]] ?? 0) << 6) | (B64_REV[clean[i + 3]] ?? 0);
-    if (o < out.length) out[o++] = (n >> 16) & 255;
-    if (o < out.length) out[o++] = (n >> 8) & 255;
-    if (o < out.length) out[o++] = n & 255;
-  }
-  return out;
-}
 
 const ERROR_CODES: ReadonlySet<string> = new Set([
   "unauthorized", "forbidden", "not_found", "bad_request", "conflict", "internal", "version",
@@ -512,32 +356,13 @@ export function parseClientFrame(raw: unknown): ClientFrame {
       if (r.token !== undefined && typeof r.token !== "string") bad("hello.token must be a string");
       if (r.sessionId !== undefined && typeof r.sessionId !== "string") bad("hello.sessionId must be a string");
       if (r.lastSeq !== undefined && typeof r.lastSeq !== "number") bad("hello.lastSeq must be a number");
-      if (r.resumeToken !== undefined && typeof r.resumeToken !== "string") bad("hello.resumeToken must be a string");
-      if (r.subscriptions !== undefined) {
-        if (!Array.isArray(r.subscriptions)) bad("hello.subscriptions must be an array");
-        for (const sub of r.subscriptions as unknown[]) {
-          if (!isRecord(sub) || typeof sub.id !== "string" || typeof sub.query !== "string") {
-            bad("hello.subscriptions[] need string id and query");
-          }
-        }
-      }
-      if (r.capabilities !== undefined) {
-        if (!isRecord(r.capabilities)) bad("hello.capabilities must be an object");
-        const c = r.capabilities as Record<string, unknown>;
-        for (const k of ["piggyback", "batch", "bulkSnapshot"]) {
-          if (c[k] !== undefined && typeof c[k] !== "boolean") bad(`hello.capabilities.${k} must be a boolean`);
-        }
-        if (c.compression !== undefined && typeof c.compression !== "boolean" && c.compression !== "zlib") {
-          bad('hello.capabilities.compression must be a boolean or "zlib"');
-        }
-        if (c.batchWindowMs !== undefined && (typeof c.batchWindowMs !== "number" || !(c.batchWindowMs >= 0))) {
-          bad("hello.capabilities.batchWindowMs must be a non-negative number");
-        }
-      }
       return r as unknown as HelloFrame;
     }
     case "subscribe": {
       if (typeof r.id !== "string" || typeof r.query !== "string") bad("subscribe needs string id and query");
+      if (r.bootSeq !== undefined && (typeof r.bootSeq !== "number" || !Number.isInteger(r.bootSeq) || r.bootSeq < 0)) {
+        bad("subscribe.bootSeq must be a non-negative integer");
+      }
       return r as unknown as SubscribeFrame;
     }
     case "unsubscribe": {
@@ -569,21 +394,8 @@ export function parseServerFrame(raw: unknown): ServerFrame {
       if (typeof r.sessionId !== "string" || typeof r.seq !== "number" || typeof r.resumed !== "boolean") {
         bad("welcome needs sessionId, seq, resumed");
       }
-      if (r.resumeToken !== undefined && typeof r.resumeToken !== "string") bad("welcome.resumeToken must be a string");
-      if (r.rev !== undefined && typeof r.rev !== "number") bad("welcome.rev must be a number");
-      if (r.capabilities !== undefined && !isRecord(r.capabilities)) bad("welcome.capabilities must be an object");
-      if (r.snapshots !== undefined) {
-        if (!Array.isArray(r.snapshots)) bad("welcome.snapshots must be an array");
-        for (const snap of r.snapshots as unknown[]) {
-          const parsed = parseServerFrame(snap);
-          if (parsed.type !== "snapshot") bad("welcome.snapshots[] must be snapshot frames");
-        }
-      }
-      if (r.subscriptionErrors !== undefined) {
-        if (!Array.isArray(r.subscriptionErrors)) bad("welcome.subscriptionErrors must be an array");
-        for (const err of r.subscriptionErrors as unknown[]) {
-          if (parseServerFrame(err).type !== "error") bad("welcome.subscriptionErrors[] must be error frames");
-        }
+      if (r.edgeSnapshotUrl !== undefined && typeof r.edgeSnapshotUrl !== "string") {
+        bad("welcome.edgeSnapshotUrl must be a string");
       }
       return r as unknown as WelcomeFrame;
     }
@@ -591,19 +403,16 @@ export function parseServerFrame(raw: unknown): ServerFrame {
       if (typeof r.id !== "string" || typeof r.query !== "string" || typeof r.seq !== "number") {
         bad("snapshot needs id, query, seq");
       }
-      if (r.rev !== undefined && typeof r.rev !== "number") bad("snapshot.rev must be a number");
       return r as unknown as SnapshotFrame;
     }
     case "diff": {
       if (typeof r.id !== "string" || typeof r.seq !== "number" || !Array.isArray(r.patch)) {
         bad("diff needs id, seq, patch[]");
       }
-      if (r.rev !== undefined && typeof r.rev !== "number") bad("diff.rev must be a number");
       return r as unknown as DiffFrame;
     }
     case "ack": {
       if (typeof r.id !== "string" || typeof r.seq !== "number") bad("ack needs id and seq");
-      if (r.rev !== undefined && typeof r.rev !== "number") bad("ack.rev must be a number");
       return r as unknown as AckFrame;
     }
     case "error": {
@@ -612,27 +421,6 @@ export function parseServerFrame(raw: unknown): ServerFrame {
       }
       if (r.id !== undefined && typeof r.id !== "string") bad("error.id must be a string");
       return r as unknown as ErrorFrame;
-    }
-    case "batch": {
-      if (typeof r.seq !== "number" || !Array.isArray(r.frames) || r.frames.length === 0) {
-        bad("batch needs seq and non-empty frames[]");
-      }
-      let maxSeq = -Infinity;
-      for (const inner of r.frames as unknown[]) {
-        const parsed = parseServerFrame(inner);
-        if (parsed.type !== "snapshot" && parsed.type !== "diff" && parsed.type !== "ack") {
-          bad("batch frames[] may only contain snapshot/diff/ack");
-        }
-        maxSeq = Math.max(maxSeq, parsed.seq);
-      }
-      if ((r.seq as number) < maxSeq) bad("batch.seq must be >= every inner seq");
-      return r as unknown as BatchFrame;
-    }
-    case "compressed": {
-      if (typeof r.seq !== "number" || r.encoding !== "zlib" || typeof r.data !== "string" || r.data.length === 0) {
-        bad('compressed needs seq, encoding "zlib", and base64 data');
-      }
-      return r as unknown as CompressedFrame;
     }
     case "pong": {
       if (typeof r.t !== "number") bad("pong.t must be a number");

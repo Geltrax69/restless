@@ -70,15 +70,20 @@ in. React users get `useLive(client, query, args)` from `@restless/client`.
 | `@restless/protocol` | Frames, `diff`/`applyPatch`, error codes, `PROTOCOL_VERSION` |
 | `@restless/client` | Live replicas, offline outbox, reconnect+resume, optimistic calls, React hook |
 | `@restless/server` | Sessions, subscriptions, action dispatch, idempotency, backpressure coalescing |
-| `@restless/edge` | Public queries as signed content-addressed chunks for CDNs (ETag, SWR, HMAC) |
+| `@restless/edge` | Public queries auto-published as signed content-addressed chunks for CDNs (ETag, SWR, HMAC); clients boot from the snapshot + diff-catch-up by seq |
 | `@restless/blob` | Chunked resumable uploads/downloads, sha256 refs, dedupe, Range |
 | `@restless/bridge` | HTTP queries/actions with API keys+scopes+rate limit, webhook inbox, OpenAPI import |
 | `@restless/cli` | `restless init / dev / doctor / inspect / replay` |
 
+Public read-mostly queries can skip the cold-start snapshot: mark them
+`{ public: true }`, pass `edge: createEdgeAutoPublisher(edge, { baseUrl })`
+to the server, and `edgeBoot: true` to the client — changes auto-publish
+to the edge, the welcome frame advertises the snapshot URL, and the
+client renders from the CDN copy, then catches up by diff. See
+[SPEC.md](SPEC.md#edge-auto-publish--snapshot-boot-fix-4).
+
 Protocol details: [SPEC.md](SPEC.md). Design and failure modes:
-[docs/architecture.md](docs/architecture.md). The 9×9 goal chart —
-centre goal, eight pillars, honest status per cell:
-[docs/MANDALA.md](docs/MANDALA.md).
+[docs/architecture.md](docs/architecture.md).
 
 ## Benchmark
 

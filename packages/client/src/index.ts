@@ -23,20 +23,15 @@
  *   sessionId+lastSeq so the server replays missed frames. If the
  *   server cannot resume, subscriptions are re-created and fresh
  *   snapshots replace the replicas.
- * - Cold start (issue #15): hello piggybacks auth + every current
- *   subscription + the resume token, and snapshots arrive inside
- *   the first `welcome` frame — one round trip after socket open,
- *   no subscribe round trip. Against an old server (welcome with
- *   no snapshots) the client falls back to subscribe frames.
- *   Optionally (`bootstrap: true`) an HTTP snapshot bootstrap races
- *   the socket connect: snapshots render as soon as they land and
- *   reconcile against the socket stream by server `rev`, so stale
- *   state from either path never overwrites newer state.
- * - Bulk (issue #16): the client negotiates batch frames (applied
- *   together, one emit per subscription), zlib-compressed frames
- *   (when an inflater is available), and bulk-diff-to-snapshot
- *   substitution. All can be turned off per option; old servers
- *   simply ignore the negotiation.
+ * - Edge snapshot boot (fix 4): with `edgeBoot`, a live() replica is
+ *   seeded from the public edge snapshot (CDN-cacheable HTTP) and
+ *   emitted immediately, then subscribing sends `bootSeq` so the
+ *   server answers with a diff catchup instead of a full snapshot.
+ *   The snapshot URL comes from `edgeBoot.snapshotUrl` (exact URL,
+ *   `{query}`/`{args}` template, or function) or, when omitted, from
+ *   the welcome frame's advertised `edgeSnapshotUrl` template. Any
+ *   boot failure (network, 404, query/args mismatch, hash mismatch)
+ *   silently falls back to the normal snapshot subscribe.
  * - Optimistic updates: call(name, args, { optimistic: { query, args?,
  *   apply } }) applies `apply(draft)` to that live replica immediately.
  *   The authoritative server state is tracked separately underneath;
@@ -53,14 +48,10 @@ import {
   RestlessError,
   applyPatch,
   clone,
-  decodeBase64,
   deepEqual,
   parseServerFrame,
-  type BootstrapResponse,
-  type ClientCapabilities,
   type ClientFrame,
   type ErrorFrame,
-  type NegotiatedCapabilities,
   type ServerFrame,
 } from "@restless/protocol";
 
@@ -92,37 +83,30 @@ export interface ReconnectOptions {
   maxAttempts?: number;
 }
 
-export interface BootstrapOptions {
-  /** Bootstrap endpoint URL. Default: ws(s) URL with http(s) scheme + "/bootstrap". */
-  url?: string;
-  /** fetch implementation. Default: global fetch. */
+export interface EdgeBootOptions {
+  /**
+   * Where to fetch the boot snapshot for a query: an exact URL
+   * (e.g. a pinned `/edge/<hash>` chunk or a latest-pointer URL), a
+   * template containing `{query}` and/or `{args}` (substituted
+   * URI-encoded; args as JSON), or a function of (query, args).
+   * Omit to use the template the server advertises in
+   * `welcome.edgeSnapshotUrl`.
+   */
+  snapshotUrl?: string | ((query: string, args: unknown) => string);
+  /** Fetch implementation. Default: global fetch. */
   fetchImpl?: typeof fetch;
-  /** Give up on the bootstrap after this long. Default 10000. */
+  /** Only boot these queries from the edge. Default: all live() queries. */
+  queries?: string[];
+  /** Give up booting (and subscribe normally) after this long. Default 3000. */
   timeoutMs?: number;
+  /** Called when a boot attempt fails and we fall back to snapshot. */
+  onBootError?: (error: unknown, query: string, args: unknown) => void;
 }
 
 export interface RestlessClientOptions {
-  /** Piggyback subscriptions on hello (default true). */
-  piggyback?: boolean;
-  /** Accept batch frames / diff coalescing (default true). */
-  batch?: boolean;
-  /** Requested coalescing window in ms (server clamps). */
-  batchWindowMs?: number;
-  /**
-   * Accept zlib-compressed frames (default true when an inflater is
-   * available: DecompressionStream or the `decompress` option).
-   */
-  compression?: boolean;
-  /** Custom zlib inflater (RFC 1950 bytes -> JSON bytes). */
-  decompress?: (data: Uint8Array) => Promise<Uint8Array> | Uint8Array;
-  /** Accept a snapshot in place of a bulk diff (default true). */
-  bulkSnapshot?: boolean;
-  /**
-   * Race an HTTP snapshot bootstrap against connect() for cold
-   * start. Opt-in; requires the server bootstrap endpoint
-   * (listen() serves it; attach() needs handleBootstrap()).
-   */
-  bootstrap?: boolean | BootstrapOptions;
+  /** Boot live replicas from edge snapshots (fix 4). `true` uses the
+   * welcome-advertised snapshot URL template. */
+  edgeBoot?: boolean | EdgeBootOptions;
   token?: string;
   WebSocketImpl?: WebSocketImpl;
   storage?: StorageAdapter;
@@ -172,11 +156,14 @@ interface Subscription {
   serverKnown: boolean;
   overlays: Map<string, (draft: never) => unknown>;
   error: RestlessError | null;
-  /** Highest rev applied to the authoritative replica. */
-  appliedRev: number;
-  /** Bootstrap snapshot held for display until socket state catches up. */
-  bootstrapData: unknown;
-  bootstrapRev: number;
+  /** Publisher seq of the edge snapshot this replica booted from. */
+  bootSeq?: number;
+  /** Replica is exactly the boot snapshot; next subscribe may send
+   * bootSeq for diff catchup. Cleared once snapshot/diff lands. */
+  bootPendingCatchup: boolean;
+  /** In-flight boot fetch; subscribe waits for it (bounded). */
+  bootPromise: Promise<void> | null;
+  bootStarted: boolean;
 }
 
 interface PendingCall {
@@ -214,13 +201,8 @@ export class RestlessClient {
   private readonly reconnectOpts: ReconnectOptions | null;
   private readonly onError?: RestlessClientOptions["onError"];
   private readonly onStatus?: RestlessClientOptions["onStatus"];
-  private readonly piggyback: boolean;
-  private readonly batch: boolean;
-  private readonly batchWindowMs?: number;
-  private readonly compression: boolean;
-  private readonly decompressFn?: RestlessClientOptions["decompress"];
-  private readonly bulkSnapshot: boolean;
-  private readonly bootstrapOpts: BootstrapOptions | null;
+  private readonly edgeBoot: EdgeBootOptions | null;
+  private advertisedEdgeSnapshotUrl: string | null = null;
 
   private socket: WebSocketLike | null = null;
   private welcomed = false;
@@ -233,12 +215,7 @@ export class RestlessClient {
   private reconnectAttempt = 0;
 
   private sessionId: string | null = null;
-  private resumeToken: string | null = null;
-  private negotiated: NegotiatedCapabilities | null = null;
   private lastSeq = 0;
-  /** Serialises inbound frames (compressed frames inflate async). */
-  private frameChain: Promise<void> = Promise.resolve();
-  private bootstrapGeneration = 0;
   private subscriptions = new Map<string, Subscription>();
   private pending = new Map<string, PendingCall>();
   private outbox: OutboxEntry[] = [];
@@ -260,17 +237,12 @@ export class RestlessClient {
           : options.reconnect;
     this.onError = options.onError;
     this.onStatus = options.onStatus;
-    this.piggyback = options.piggyback !== false;
-    this.batch = options.batch !== false;
-    this.batchWindowMs = options.batchWindowMs;
-    this.decompressFn = options.decompress;
-    this.compression =
-      options.compression !== false &&
-      (options.decompress !== undefined ||
-        typeof (globalThis as { DecompressionStream?: unknown }).DecompressionStream === "function");
-    this.bulkSnapshot = options.bulkSnapshot !== false;
-    this.bootstrapOpts =
-      options.bootstrap === true ? {} : options.bootstrap ? options.bootstrap : null;
+    this.edgeBoot =
+      options.edgeBoot === undefined || options.edgeBoot === false
+        ? null
+        : options.edgeBoot === true
+          ? {}
+          : options.edgeBoot;
     this.loadOutbox();
   }
 
@@ -278,14 +250,15 @@ export class RestlessClient {
     return this.welcomed && this.socket !== null && this.socket.readyState === WS_OPEN;
   }
 
-  /** Features the server negotiated for this session (null pre-welcome / old server). */
-  get capabilities(): NegotiatedCapabilities | null {
-    return this.negotiated;
-  }
-
   /** Number of actions waiting in the offline outbox. */
   get outboxSize(): number {
     return this.outbox.length;
+  }
+
+  /** Edge snapshot URL template advertised by the server's welcome
+   * frame (fix 4), or null when none was advertised. */
+  get edgeSnapshotUrl(): string | null {
+    return this.advertisedEdgeSnapshotUrl;
   }
 
   /* ---------------- connection lifecycle ---------------- */
@@ -299,11 +272,6 @@ export class RestlessClient {
       this.connectResolve = resolve;
       this.connectReject = reject;
     });
-    // HTTP bootstrap races the socket; whichever lands first
-    // renders, rev reconciliation keeps the newer state.
-    if (this.bootstrapOpts && this.subscriptions.size > 0) {
-      void this.runBootstrap(++this.bootstrapGeneration);
-    }
     this.openSocket();
     return this.connectPromise;
   }
@@ -311,7 +279,6 @@ export class RestlessClient {
   /** Final close: no reconnect, pending calls reject. Outbox stays persisted. */
   close(): void {
     this.intentionalClose = true;
-    this.bootstrapGeneration++;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -371,46 +338,23 @@ export class RestlessClient {
     this.welcomed = false;
 
     socket.addEventListener("open", () => {
-      const capabilities: ClientCapabilities = {
-        piggyback: this.piggyback,
-        batch: this.batch,
-        compression: this.compression ? "zlib" : false,
-        bulkSnapshot: this.bulkSnapshot,
-        ...(this.batchWindowMs !== undefined ? { batchWindowMs: this.batchWindowMs } : {}),
-      };
       const hello: ClientFrame = {
         type: "hello",
         protocol: PROTOCOL_VERSION,
         ...(this.token !== undefined ? { token: this.token } : {}),
         ...(this.sessionId ? { sessionId: this.sessionId, lastSeq: this.lastSeq } : {}),
-        ...(this.resumeToken ? { resumeToken: this.resumeToken } : {}),
-        ...(this.piggyback && this.subscriptions.size > 0
-          ? {
-              subscriptions: [...this.subscriptions.values()].map((sub) => ({
-                id: sub.id, query: sub.query, args: clone(sub.args),
-              })),
-            }
-          : {}),
-        capabilities,
       };
       socket.send(JSON.stringify(hello));
     });
     socket.addEventListener("message", (event: { data: unknown }) => {
       if (this.socket !== socket) return;
-      const text = String(event.data);
-      // Chain frames so an async inflate can never reorder delivery.
-      this.frameChain = this.frameChain.then(async () => {
-        if (this.socket !== socket) return;
-        let frame: ServerFrame;
-        try {
-          frame = parseServerFrame(JSON.parse(text));
-          if (frame.type === "compressed") frame = await this.inflateFrame(frame);
-        } catch {
-          return; // ignore unparseable/uninflatable frames
-        }
-        if (this.socket !== socket) return;
-        this.handleFrame(frame);
-      });
+      let frame: ServerFrame;
+      try {
+        frame = parseServerFrame(JSON.parse(String(event.data)));
+      } catch {
+        return; // ignore unparseable frames
+      }
+      this.handleFrame(frame);
     });
     socket.addEventListener("close", () => {
       if (this.socket !== socket) return;
@@ -422,124 +366,6 @@ export class RestlessClient {
       // the socket never opened, some impls only fire error — the
       // close that follows still drives us. Nothing to do here.
     });
-  }
-
-  private async inflateFrame(
-    frame: Extract<ServerFrame, { type: "compressed" }>,
-  ): Promise<ServerFrame> {
-    const bytes = decodeBase64(frame.data);
-    let plain: Uint8Array;
-    if (this.decompressFn) {
-      plain = await this.decompressFn(bytes);
-    } else {
-      const DS = (globalThis as unknown as {
-        DecompressionStream: new (format: string) => TransformStream<Uint8Array, Uint8Array>;
-      }).DecompressionStream;
-      const ds = new DS("deflate");
-      const writer = ds.writable.getWriter();
-      void writer.write(bytes).then(() => writer.close());
-      const reader = ds.readable.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        total += value.length;
-      }
-      plain = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        plain.set(chunk, offset);
-        offset += chunk.length;
-      }
-    }
-    const inner = parseServerFrame(JSON.parse(new TextDecoder().decode(plain)));
-    if (inner.type === "compressed") {
-      throw new RestlessError("bad_request", "nested compressed frame");
-    }
-    return inner;
-  }
-
-  private bootstrapUrl(): string {
-    if (this.bootstrapOpts?.url) return this.bootstrapOpts.url;
-    const url = new URL(this.url);
-    url.protocol = url.protocol === "wss:" ? "https:" : "http:";
-    url.pathname = `${url.pathname.replace(/\/$/, "")}/bootstrap`;
-    url.search = "";
-    return url.toString();
-  }
-
-  /**
-   * Fetch HTTP snapshots in parallel with the socket connect and
-   * render them immediately. Reconciliation by rev (see
-   * applyBootstrapSnapshot) means a slow bootstrap can never
-   * overwrite newer socket state, and vice versa. Failures are
-   * silent: the socket path is authoritative and still coming.
-   */
-  private async runBootstrap(generation: number): Promise<void> {
-    const opts = this.bootstrapOpts;
-    if (!opts) return;
-    const fetchImpl = opts.fetchImpl ?? (globalThis as { fetch?: typeof fetch }).fetch;
-    if (!fetchImpl) return;
-    const subscriptions = [...this.subscriptions.values()].map((sub) => ({
-      id: sub.id, query: sub.query, args: clone(sub.args),
-    }));
-    if (subscriptions.length === 0) return;
-    try {
-      const controller =
-        typeof AbortController === "function" ? new AbortController() : null;
-      const timer = controller
-        ? setTimeout(() => controller.abort(), opts.timeoutMs ?? 10000)
-        : null;
-      (timer as { unref?: () => void } | null)?.unref?.();
-      let response: Response;
-      try {
-        response = await fetchImpl(this.bootstrapUrl(), {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...(this.token !== undefined ? { authorization: `Bearer ${this.token}` } : {}),
-          },
-          body: JSON.stringify({
-            ...(this.token !== undefined ? { token: this.token } : {}),
-            subscriptions,
-          }),
-          ...(controller ? { signal: controller.signal } : {}),
-        });
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-      if (!response.ok || generation !== this.bootstrapGeneration || this.intentionalClose) return;
-      const body = (await response.json()) as BootstrapResponse;
-      if (generation !== this.bootstrapGeneration || this.intentionalClose) return;
-      if (!body || !Array.isArray(body.snapshots)) return;
-      for (const snap of body.snapshots) {
-        const sub = this.subscriptions.get(snap.id);
-        if (!sub || sub.query !== snap.query || typeof snap.rev !== "number") continue;
-        this.applyBootstrapSnapshot(sub, snap.data, snap.rev);
-      }
-      for (const err of body.errors ?? []) {
-        const sub = err.id ? this.subscriptions.get(err.id) : undefined;
-        // Only surface bootstrap errors when we have nothing to
-        // show; the socket welcome reports the same failure.
-        if (sub && !sub.hasData) {
-          const error = new RestlessError(err.code, err.message);
-          sub.error = error;
-          this.onError?.(error, err);
-        }
-      }
-    } catch {
-      // Bootstrap is an optimisation; the socket still delivers.
-    }
-  }
-
-  private applyBootstrapSnapshot(sub: Subscription, data: unknown, rev: number): void {
-    if (rev <= sub.appliedRev || rev <= sub.bootstrapRev) return; // stale
-    sub.bootstrapData = clone(data);
-    sub.bootstrapRev = rev;
-    sub.error = null;
-    if (sub.overlays.size === 0) this.emit(sub, clone(data));
   }
 
   private handleSocketDown(_cause: unknown): void {
@@ -604,21 +430,16 @@ export class RestlessClient {
     return false;
   }
 
-  /**
-   * Apply one server frame. `dirty` collects subscriptions whose
-   * display changed during a batch so each emits once, with its
-   * final state, after the whole batch (and its acks) applied.
-   */
-  private handleFrame(frame: ServerFrame, dirty?: Set<Subscription>): void {
+  private handleFrame(frame: ServerFrame): void {
     switch (frame.type) {
       case "welcome": {
+        if (frame.edgeSnapshotUrl !== undefined) {
+          this.advertisedEdgeSnapshotUrl = frame.edgeSnapshotUrl;
+        }
         const resumed = frame.resumed && frame.sessionId === this.sessionId;
         this.sessionId = frame.sessionId;
-        if (frame.resumeToken) this.resumeToken = frame.resumeToken;
-        this.negotiated = frame.capabilities ?? null;
         if (!resumed) {
-          // Fresh session: server has no subscriptions for us,
-          // except any piggybacked ones snapshotted below.
+          // Fresh session: server has no subscriptions for us.
           this.lastSeq = frame.seq;
           for (const sub of this.subscriptions.values()) sub.serverKnown = false;
         } else {
@@ -626,29 +447,11 @@ export class RestlessClient {
         }
         this.welcomed = true;
         this.reconnectAttempt = 0;
-        // Piggyback snapshots/errors ride this first frame.
-        for (const snap of frame.snapshots ?? []) {
-          this.lastSeq = Math.max(this.lastSeq, snap.seq);
-          const sub = this.subscriptions.get(snap.id);
-          if (!sub) continue;
-          sub.serverKnown = true;
-          this.applySnapshot(sub, snap.data, snap.rev, dirty);
-        }
-        for (const err of frame.subscriptionErrors ?? []) {
-          const sub = err.id ? this.subscriptions.get(err.id) : undefined;
-          if (sub) {
-            sub.serverKnown = true; // retry happens on next hello
-            const error = new RestlessError(err.code, err.message);
-            sub.error = error;
-            this.onError?.(error, err);
-          }
-        }
-        // (Re)subscribe everything the server doesn't already know
-        // (old server without piggyback, or subs added mid-connect),
+        // (Re)subscribe everything the server doesn't already know,
         // then flush the outbox (subscribe first so the snapshot
         // predates our queued actions' diffs).
         for (const sub of this.subscriptions.values()) {
-          if (!sub.serverKnown) this.sendSubscribe(sub);
+          if (!sub.serverKnown) this.maybeSubscribe(sub);
         }
         this.flushOutbox();
         this.onStatus?.("connected");
@@ -656,37 +459,39 @@ export class RestlessClient {
         this.clearConnectWaiters();
         return;
       }
-      case "batch": {
-        this.lastSeq = Math.max(this.lastSeq, frame.seq);
-        const batchDirty = dirty ?? new Set<Subscription>();
-        for (const inner of frame.frames) this.handleFrame(inner, batchDirty);
-        if (!dirty) for (const sub of batchDirty) this.emitDisplay(sub);
-        return;
-      }
       case "snapshot": {
         this.lastSeq = Math.max(this.lastSeq, frame.seq);
         const sub = this.subscriptions.get(frame.id);
         if (!sub) return;
-        sub.serverKnown = true;
-        this.applySnapshot(sub, frame.data, frame.rev, dirty);
+        sub.serverData = clone(frame.data);
+        sub.hasServerData = true;
+        sub.bootPendingCatchup = false;
+        sub.error = null;
+        if (sub.overlays.size === 0) this.emit(sub, clone(frame.data));
+        // else: optimistic display stays; ack/error will reconcile.
         return;
       }
       case "diff": {
         this.lastSeq = Math.max(this.lastSeq, frame.seq);
         const sub = this.subscriptions.get(frame.id);
         if (!sub || !sub.hasServerData) return;
+        const before = sub.serverData;
         try {
           sub.serverData = applyPatch(sub.serverData, frame.patch);
         } catch {
           // Replica diverged (shouldn't happen with seq-ordered
-          // delivery): force a fresh snapshot.
+          // delivery): force a fresh snapshot (no bootSeq this time).
+          sub.bootPendingCatchup = false;
           sub.serverKnown = false;
           if (this.connected) this.sendSubscribe(sub);
           return;
         }
-        if (frame.rev !== undefined) sub.appliedRev = Math.max(sub.appliedRev, frame.rev);
-        sub.error = null;
-        this.markDisplayDirty(sub, dirty);
+        sub.bootPendingCatchup = false;
+        // Empty/no-op diff (e.g. boot snapshot already current):
+        // replica is exact, don't re-emit identical state.
+        if (sub.overlays.size === 0 && !deepEqual(before, sub.serverData)) {
+          this.emit(sub, clone(sub.serverData));
+        }
         return;
       }
       case "ack": {
@@ -695,10 +500,7 @@ export class RestlessClient {
         this.removeFromOutbox(frame.id);
         if (!call) return; // ack for an action restored from storage
         this.pending.delete(frame.id);
-        this.settleOptimistic(call, dirty);
-        // Inside a batch, emits land before ack promises resolve
-        // (the batch case emits, then microtasks run), preserving
-        // "replica current when call() resolves".
+        this.settleOptimistic(call);
         call.resolve(clone(frame.result) as never);
         return;
       }
@@ -712,7 +514,7 @@ export class RestlessClient {
         if (call && frame.id) {
           this.pending.delete(frame.id);
           this.removeFromOutbox(frame.id);
-          this.settleOptimistic(call, dirty);
+          this.settleOptimistic(call);
           call.reject(error);
           return;
         }
@@ -729,50 +531,7 @@ export class RestlessClient {
         }
         return;
       }
-      case "compressed":
-        return; // inflated before handleFrame; never reaches here
     }
-  }
-
-  private applySnapshot(
-    sub: Subscription,
-    data: unknown,
-    rev: number | undefined,
-    dirty?: Set<Subscription>,
-  ): void {
-    sub.serverData = clone(data);
-    sub.hasServerData = true;
-    if (rev !== undefined) sub.appliedRev = Math.max(sub.appliedRev, rev);
-    sub.error = null;
-    this.markDisplayDirty(sub, dirty);
-  }
-
-  private markDisplayDirty(sub: Subscription, dirty?: Set<Subscription>): void {
-    if (sub.overlays.size > 0) return; // optimistic display stays
-    if (dirty) dirty.add(sub);
-    else this.emitDisplay(sub);
-  }
-
-  /**
-   * Emit the display value: authoritative socket state, unless a
-   * bootstrap snapshot with a higher rev is still ahead of it —
-   * then the bootstrap value stays on screen (no stale overwrite)
-   * until a socket frame with rev >= bootstrapRev arrives. Frames
-   * without rev (old server) are authoritative and always emit.
-   */
-  private emitDisplay(sub: Subscription): void {
-    if (!sub.hasServerData) return;
-    if (sub.overlays.size > 0) {
-      this.emit(sub, this.displayWithOverlays(sub));
-      return;
-    }
-    if (sub.bootstrapRev > sub.appliedRev && sub.bootstrapRev > 0) {
-      if (!sub.hasData || !deepEqual(sub.data, sub.bootstrapData)) {
-        this.emit(sub, clone(sub.bootstrapData));
-      }
-      return;
-    }
-    this.emit(sub, clone(sub.serverData));
   }
 
   private emit(sub: Subscription, data: unknown): void {
@@ -810,12 +569,13 @@ export class RestlessClient {
       serverKnown: false,
       overlays: new Map(),
       error: null,
-      appliedRev: 0,
-      bootstrapData: undefined,
-      bootstrapRev: 0,
+      bootPendingCatchup: false,
+      bootPromise: null,
+      bootStarted: false,
     };
     this.subscriptions.set(sub.id, sub);
-    if (this.connected) this.sendSubscribe(sub);
+    this.startEdgeBoot(sub);
+    if (this.connected) this.maybeSubscribe(sub);
     return {
       id: sub.id,
       unsubscribe: () => {
@@ -827,9 +587,139 @@ export class RestlessClient {
   }
 
   private sendSubscribe(sub: Subscription): void {
-    if (this.send({ type: "subscribe", id: sub.id, query: sub.query, args: clone(sub.args) })) {
+    const frame: ClientFrame = {
+      type: "subscribe",
+      id: sub.id,
+      query: sub.query,
+      args: clone(sub.args),
+      // Fix 4: only while the replica is exactly the boot snapshot.
+      ...(sub.bootPendingCatchup && sub.bootSeq !== undefined
+        ? { bootSeq: sub.bootSeq }
+        : {}),
+    };
+    if (this.send(frame)) {
       sub.serverKnown = true;
     }
+  }
+
+  /** Subscribe now, or after the in-flight edge boot settles so the
+   * subscribe can carry bootSeq. Boot is time-bounded and never
+   * rejects, so this cannot wedge a subscription. */
+  private maybeSubscribe(sub: Subscription): void {
+    this.startEdgeBoot(sub);
+    if (sub.bootPromise) {
+      const sessionAtStart = this.sessionId;
+      void sub.bootPromise.then(() => {
+        if (
+          this.connected &&
+          this.sessionId === sessionAtStart &&
+          this.subscriptions.get(sub.id) === sub &&
+          !sub.serverKnown
+        ) {
+          this.sendSubscribe(sub);
+        }
+      });
+      return;
+    }
+    this.sendSubscribe(sub);
+  }
+
+  /* ---------------- edge snapshot boot (fix 4) ---------------- */
+
+  private edgeBootUrl(sub: Subscription): string | null {
+    if (!this.edgeBoot) return null;
+    if (this.edgeBoot.queries && !this.edgeBoot.queries.includes(sub.query)) return null;
+    const configured = this.edgeBoot.snapshotUrl;
+    const template =
+      typeof configured === "function"
+        ? configured(sub.query, clone(sub.args))
+        : (configured ?? this.advertisedEdgeSnapshotUrl ?? undefined);
+    if (!template) return null;
+    if (!template.includes("{query}") && !template.includes("{args}")) {
+      return template; // exact (pinned chunk or latest-pointer) URL
+    }
+    return template
+      .replaceAll("{query}", encodeURIComponent(sub.query))
+      .replaceAll("{args}", encodeURIComponent(JSON.stringify(sub.args ?? {})));
+  }
+
+  private startEdgeBoot(sub: Subscription): void {
+    if (!this.edgeBoot || sub.bootStarted || sub.hasServerData) return;
+    const url = this.edgeBootUrl(sub);
+    if (!url) return; // no URL yet; welcome may advertise one
+    sub.bootStarted = true;
+    sub.bootPromise = this.fetchEdgeBoot(sub, url)
+      .catch((e) => {
+        this.edgeBoot?.onBootError?.(e, sub.query, clone(sub.args));
+      })
+      .finally(() => {
+        sub.bootPromise = null;
+      });
+  }
+
+  private async fetchEdgeBoot(sub: Subscription, url: string): Promise<void> {
+    const fetchImpl =
+      this.edgeBoot?.fetchImpl ??
+      (globalThis as { fetch?: typeof fetch }).fetch;
+    if (!fetchImpl) throw new Error("edgeBoot: no fetch implementation available");
+    const timeoutMs = this.edgeBoot?.timeoutMs ?? 3000;
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+    (timer as { unref?: () => void } | null)?.unref?.();
+    let body: unknown;
+    try {
+      const res = await fetchImpl(url, {
+        headers: { accept: "application/json" },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!res.ok) throw new Error(`edgeBoot: snapshot fetch ${res.status} for ${sub.query}`);
+      body = await res.json();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    // Envelope {hash, chunk, signature} or a bare chunk.
+    const envelope = body as { hash?: unknown; chunk?: unknown };
+    const chunk = (
+      envelope && typeof envelope === "object" && "chunk" in envelope
+        ? envelope.chunk
+        : body
+    ) as {
+      kind?: unknown;
+      query?: unknown;
+      args?: unknown;
+      data?: unknown;
+      seq?: unknown;
+    } | null;
+    if (!chunk || typeof chunk !== "object" || chunk.kind !== "snapshot") {
+      throw new Error(`edgeBoot: not a snapshot chunk for ${sub.query}`);
+    }
+    if (chunk.query !== sub.query) {
+      throw new Error(`edgeBoot: snapshot query ${String(chunk.query)} != ${sub.query}`);
+    }
+    if (chunk.args !== undefined && !deepEqual(chunk.args, sub.args ?? {})) {
+      throw new Error(`edgeBoot: snapshot args do not match subscription ${sub.query}`);
+    }
+    // Content-address check when the envelope carries a hash and
+    // WebCrypto is available: a tampered/stale-CDN chunk is rejected
+    // and we fall back to a server snapshot. (The HMAC signature is
+    // server-side only; the secret never reaches clients.)
+    if (typeof envelope?.hash === "string") {
+      const ok = await verifyChunkHash(chunk, envelope.hash);
+      if (ok === false) throw new Error(`edgeBoot: snapshot hash mismatch for ${sub.query}`);
+    }
+    if (this.subscriptions.get(sub.id) !== sub) return;
+    if (sub.hasServerData) return; // server snapshot/diff already won
+    sub.serverData = clone(chunk.data ?? null);
+    sub.hasServerData = true;
+    sub.bootSeq =
+      typeof chunk.seq === "number" && Number.isInteger(chunk.seq) && chunk.seq >= 0
+        ? chunk.seq
+        : undefined;
+    sub.bootPendingCatchup = sub.bootSeq !== undefined;
+    if (sub.overlays.size === 0) this.emit(sub, clone(sub.serverData));
   }
 
   /* ---------------- actions / outbox ---------------- */
@@ -934,25 +824,18 @@ export class RestlessClient {
   }
 
   /** Ack or error: drop the overlay, emit authoritative state. */
-  private settleOptimistic(call: PendingCall, dirty?: Set<Subscription>): void {
+  private settleOptimistic(call: PendingCall): void {
     if (!call.optimisticSubId) return;
     const sub = this.subscriptions.get(call.optimisticSubId);
     if (!sub) return;
     sub.overlays.delete(call.id);
     if (!sub.hasServerData) return;
     if (sub.overlays.size === 0) {
-      // emitDisplay honours a still-ahead bootstrap snapshot.
-      const display =
-        sub.bootstrapRev > sub.appliedRev && sub.bootstrapRev > 0
-          ? sub.bootstrapData
-          : sub.serverData;
-      if (!deepEqual(sub.data, display)) this.markDisplayDirty(sub, dirty);
+      if (!deepEqual(sub.data, sub.serverData)) this.emit(sub, clone(sub.serverData));
       else {
-        sub.data = clone(display);
+        sub.data = clone(sub.serverData);
         sub.hasData = true;
       }
-    } else if (dirty) {
-      dirty.add(sub);
     } else {
       this.emit(sub, this.displayWithOverlays(sub));
     }
@@ -970,5 +853,46 @@ export class RestlessClient {
       this.pingWaiters.set(t, resolve);
       this.send({ type: "ping", t });
     });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Edge chunk hash verification (fix 4)                                */
+/* ------------------------------------------------------------------ */
+
+/** Canonical JSON (sorted keys), matching @restless/edge. Local copy
+ * so the client needs no dependency on the edge package. */
+function canonicalJSON(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    const encoded = JSON.stringify(value);
+    if (encoded === undefined) throw new TypeError("canonicalJSON: not JSON");
+    return encoded;
+  }
+  if (Array.isArray(value)) return `[${value.map(canonicalJSON).join(",")}]`;
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${canonicalJSON((value as Record<string, unknown>)[k])}`)
+    .join(",")}}`;
+}
+
+/**
+ * True/false when WebCrypto can check sha256(canonical chunk) against
+ * the envelope hash; null when it cannot (older runtime) — callers
+ * then accept the chunk over TLS as before.
+ */
+async function verifyChunkHash(chunk: unknown, hash: string): Promise<boolean | null> {
+  const subtle = (globalThis as { crypto?: Crypto }).crypto?.subtle;
+  if (!subtle || !/^[a-f0-9]{64}$/.test(hash)) return null;
+  try {
+    const digest = await subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(canonicalJSON(chunk)),
+    );
+    const hex = [...new Uint8Array(digest)]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    return hex === hash;
+  } catch {
+    return null;
   }
 }

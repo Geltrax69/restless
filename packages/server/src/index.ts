@@ -19,12 +19,6 @@
  *   the handler. Scope is user-id (when auth provides one) + action
  *   name + key, so a resend after a lost session still dedupes for
  *   authenticated users; anonymous dedupe is per-session.
- * - Multi-node (opt-in): pass shared `stores` (session /
- *   idempotency / pubsub — see ./stores.ts and
- *   `@restless/server/redis`) and every node fans publish notices
- *   out to the others, dedupes actions across nodes, and can resume
- *   sessions created elsewhere. Without stores, behaviour is the
- *   single-process in-memory original, unchanged.
  * - Backpressure: if a socket's bufferedAmount exceeds the threshold
  *   (default 1 MiB), diffs for that socket are coalesced — only the
  *   latest state per subscription is kept, and one diff (from the
@@ -32,6 +26,18 @@
  *   after `coalesceMaxMs`. Never an unbounded queue. Sockets past
  *   the hard cap (default 16 MiB) are closed (1013); the session is
  *   retained so the client can resume.
+ * - Edge auto-publish (fix 4): live queries registered
+ *   `{ public: true }` are republished to the configured edge hook on
+ *   every change (action, publish(), subscribe, publishEdge()), each
+ *   with a server-global publisher `seq`. The welcome frame advertises
+ *   the edge snapshot URL template (`edgeSnapshotUrl`, additive), and
+ *   a subscribe carrying `bootSeq` is answered with a diff from the
+ *   booted snapshot state when the server still holds it, instead of
+ *   a full snapshot. Public data is computed with
+ *   `ctx = { user: null, sessionId: "edge" }`: a public query must
+ *   return the same value for everyone — never mark per-user data
+ *   public. If `authorize` rejects the anonymous ctx, nothing is
+ *   published to the edge for that variant.
  */
 
 import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
@@ -55,23 +61,6 @@ import {
 
 export { RestlessError } from "@restless/protocol";
 export type { RestlessErrorCode } from "@restless/protocol";
-export {
-  MemoryIdempotencyStore,
-  MemoryPubSub,
-  MemorySessionStore,
-  createMemoryStores,
-} from "./stores.js";
-export type {
-  IdempotencyRecord,
-  IdempotencyStore,
-  PubSubHandler,
-  PubSubStore,
-  RestlessStores,
-  SessionStore,
-  StoredSession,
-  StoredSubscription,
-} from "./stores.js";
-import type { RestlessStores, StoredSession } from "./stores.js";
 
 export interface HandlerContext {
   /** Whatever `auth(token)` returned (null when no auth configured). */
@@ -86,6 +75,46 @@ export type AuthorizeFn = (
 
 export interface HandlerOptions {
   authorize?: AuthorizeFn;
+  /**
+   * Public query (fix 4): auto-publish every change to the edge hook
+   * (see RestlessServerOptions.edge) as a signed snapshot chunk, and
+   * allow clients to boot from that snapshot + diff-catch-up by seq.
+   * The value must be identical for every viewer; it is computed with
+   * an anonymous ctx for the edge. Never set this on per-user data.
+   */
+  public?: boolean;
+  /** Args variants to seed/track for edge publishing before any
+   * subscriber arrives, e.g. `[{}]` or `[{ board: 1 }, { board: 2 }]`.
+   * Variants are also learned from subscriptions and publishEdge(). */
+  publicArgs?: unknown[];
+}
+
+/**
+ * Edge auto-publish hook (structural; `@restless/edge`'s
+ * `createEdgeAutoPublisher(edge, { baseUrl })` satisfies it, so the
+ * server needs no runtime dependency on the edge package).
+ */
+export interface EdgePublishHook {
+  publish(
+    query: string,
+    args: unknown,
+    data: unknown,
+    opts: { seq: number },
+  ): { hash: string; url: string } | Promise<{ hash: string; url: string }>;
+  /** Snapshot URL template advertised in welcome.edgeSnapshotUrl,
+   * e.g. "https://cdn.example/edge/latest/{query}?args={args}". */
+  snapshotUrlTemplate?: string;
+}
+
+/** Current edge state of one public query+args variant. */
+export interface EdgeSnapshotInfo {
+  query: string;
+  args: unknown;
+  /** Publisher seq of the latest published state. */
+  seq: number;
+  hash?: string;
+  url?: string;
+  data: unknown;
 }
 
 export type LiveFn = (args: never, ctx: HandlerContext) => unknown;
@@ -108,34 +137,13 @@ export interface RestlessServerOptions {
   coalesceMaxMs?: number;
   /** Default upgrade path for attach()/listen(). Default "/restless". */
   path?: string;
-  /**
-   * Shared stores for multi-node deployments. Any subset may be
-   * supplied; omitted stores keep the single-node in-memory
-   * behaviour. See docs/multi-node.md. The server never closes
-   * stores it was given — their lifecycle is the caller's.
-   */
-  stores?: RestlessStores;
-  /** Identity of this node in pub/sub notices and store records.
-   *  Default: a random UUID per server instance. */
-  nodeId?: string;
-  /** Pub/sub channel for publish fan-out. Default "restless:publish". */
-  pubsubChannel?: string;
-  /** How long a settled idempotency result is kept in a shared
-   *  store. Default 1 hour. (Built-in cache: `idempotencyCacheSize`.) */
-  idempotencyTtlMs?: number;
-  /** How long a shared-store idempotency claim may stay pending
-   *  before another node may take it over. Must exceed your longest
-   *  handler runtime. Default 30 s. */
-  idempotencyPendingTtlMs?: number;
-  /** Poll interval while waiting on another node's pending
-   *  idempotency claim. Default 15 ms. */
-  idempotencyPollMs?: number;
-  /** Called when a store operation fails in a place where the
-   *  request itself can still succeed (session persistence, pub/sub
-   *  broadcast, recording a settled result). Default: swallowed.
-   *  Idempotency claim/read failures are NOT swallowed — the action
-   *  fails closed rather than risk running twice. */
-  onStoreError?: (error: unknown, operation: string) => void;
+  /** Edge auto-publish hook for `{ public: true }` live queries. */
+  edge?: EdgePublishHook;
+  /** Override the snapshot URL template advertised in the welcome
+   * frame (defaults to the hook's snapshotUrlTemplate). */
+  edgeSnapshotUrl?: string;
+  /** Boot states kept per public variant for diff catchup. Default 100. */
+  edgeHistorySize?: number;
 }
 
 interface Subscription {
@@ -165,12 +173,38 @@ interface Session {
   socket: WebSocket | null;
   coalesceTimer: ReturnType<typeof setTimeout> | null;
   expiryTimer: ReturnType<typeof setTimeout> | null;
-  persistTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface Handler {
   fn: (args: unknown, ctx: HandlerContext) => unknown;
   authorize?: AuthorizeFn;
+  public?: boolean;
+}
+
+interface PublicVariant {
+  query: string;
+  args: unknown;
+  /** Latest published state; undefined until first publish. */
+  data: unknown;
+  hasData: boolean;
+  seq: number;
+  hash?: string;
+  url?: string;
+  /** seq -> state, bounded, for bootSeq diff catchup. */
+  history: Map<number, unknown>;
+  /** Serialises refreshes of this variant. */
+  chain: Promise<unknown>;
+}
+
+/** Stable key for query+args (sorted object keys, JSON values only). */
+function variantKey(query: string, args: unknown): string {
+  const encode = (v: unknown): string => {
+    if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+    if (Array.isArray(v)) return `[${v.map(encode).join(",")}]`;
+    const keys = Object.keys(v as Record<string, unknown>).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${encode((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  };
+  return `${query}\n${encode(args ?? {})}`;
 }
 
 interface IdempotencyEntry {
@@ -199,16 +233,13 @@ export class RestlessServer {
   private readonly hardBackpressureBytes: number;
   private readonly coalesceMaxMs: number;
   private readonly defaultPath: string;
-  private readonly stores: RestlessStores;
-  private readonly nodeId: string;
-  private readonly pubsubChannel: string;
-  private readonly idempotencyTtlMs: number;
-  private readonly idempotencyPendingTtlMs: number;
-  private readonly idempotencyPollMs: number;
-  private readonly onStoreError?: RestlessServerOptions["onStoreError"];
-  private pubsubReady: Promise<void> | null = null;
-  private pubsubUnsubscribe: (() => Promise<void>) | null = null;
-  private pendingPersists = new Set<Promise<void>>();
+  private readonly edgeHook?: EdgePublishHook;
+  private readonly edgeSnapshotUrlTemplate?: string;
+  private readonly edgeHistorySize: number;
+  private publicVariants = new Map<string, PublicVariant>();
+  private edgeSeqCounter = 0;
+  /** Last auto-publish failure (auto paths never break actions). */
+  lastEdgeError: unknown = null;
 
   constructor(options: RestlessServerOptions = {}) {
     this.authFn = options.auth;
@@ -219,60 +250,31 @@ export class RestlessServer {
     this.hardBackpressureBytes = options.hardBackpressureBytes ?? 16 * 1024 * 1024;
     this.coalesceMaxMs = options.coalesceMaxMs ?? 1000;
     this.defaultPath = options.path ?? DEFAULT_PATH;
-    this.stores = options.stores ?? {};
-    this.nodeId = options.nodeId ?? randomUUID();
-    this.pubsubChannel = options.pubsubChannel ?? "restless:publish";
-    this.idempotencyTtlMs = options.idempotencyTtlMs ?? 60 * 60 * 1000;
-    this.idempotencyPendingTtlMs = options.idempotencyPendingTtlMs ?? 30 * 1000;
-    this.idempotencyPollMs = options.idempotencyPollMs ?? 15;
-    this.onStoreError = options.onStoreError;
-    if (this.stores.pubsub) {
-      // Subscribe eagerly so notices are not missed between
-      // construction and listen(); listen() and ready() await this.
-      const pubsub = this.stores.pubsub;
-      this.pubsubReady = pubsub
-        .subscribe(this.pubsubChannel, (message) => this.onRemotePublish(message))
-        .then((unsubscribe) => {
-          this.pubsubUnsubscribe = unsubscribe;
-        });
-      // Avoid an unhandled rejection if nobody awaits ready();
-      // awaiters of pubsubReady still see the failure.
-      this.pubsubReady.catch(() => { /* surfaced via ready()/listen() */ });
-    }
-  }
-
-  /** Resolves once the pub/sub subscription (if any) is live, so
-   *  this node cannot miss another node's publish notices.
-   *  `listen()` already awaits it; call it yourself when using
-   *  `attach()` or programmatic-only access. */
-  async ready(): Promise<void> {
-    if (this.pubsubReady) await this.pubsubReady;
-  }
-
-  /** Flush pending session-store writes. Useful before shutdown
-   *  and in tests; `close()` calls it too. */
-  async flushStores(): Promise<void> {
-    for (const session of this.sessions.values()) {
-      if (session.persistTimer) {
-        clearTimeout(session.persistTimer);
-        session.persistTimer = null;
-        this.persistSessionNow(session);
-      }
-    }
-    await Promise.all([...this.pendingPersists]);
-  }
-
-  private storeError(error: unknown, operation: string): void {
-    try {
-      this.onStoreError?.(error, operation);
-    } catch { /* a broken error handler must not break the server */ }
+    this.edgeHook = options.edge;
+    this.edgeSnapshotUrlTemplate =
+      options.edgeSnapshotUrl ?? options.edge?.snapshotUrlTemplate;
+    this.edgeHistorySize = options.edgeHistorySize ?? 100;
   }
 
   /* ---------------- registration ---------------- */
 
   live<A = never>(name: string, fn: (args: A, ctx: HandlerContext) => unknown, opts: HandlerOptions = {}): this {
     if (this.liveHandlers.has(name)) throw new Error(`live query "${name}" already registered`);
-    this.liveHandlers.set(name, { fn: fn as Handler["fn"], authorize: opts.authorize });
+    this.liveHandlers.set(name, {
+      fn: fn as Handler["fn"],
+      authorize: opts.authorize,
+      public: opts.public === true,
+    });
+    if (opts.public && opts.publicArgs) {
+      for (const args of opts.publicArgs) {
+        // Seed the edge before any subscriber arrives. Fire-and-forget
+        // here (registration is sync); publishEdge() is the awaitable,
+        // error-surfacing form.
+        void this.refreshPublicVariant(name, args ?? {}).catch((e) => {
+          this.lastEdgeError = e;
+        });
+      }
+    }
     return this;
   }
 
@@ -338,12 +340,6 @@ export class RestlessServer {
    * with args, only subscriptions whose args deep-equal them.
    */
   async publish(query?: string, args?: unknown): Promise<void> {
-    await this.publishLocal(query, args);
-    await this.broadcastPublish(query, args);
-  }
-
-  /** Recompute only this node's subscriptions (no fan-out). */
-  private async publishLocal(query?: string, args?: unknown): Promise<void> {
     const jobs: Promise<void>[] = [];
     for (const session of this.sessions.values()) {
       for (const sub of session.subscriptions.values()) {
@@ -352,43 +348,115 @@ export class RestlessServer {
         jobs.push(this.recompute(session, sub));
       }
     }
-    await Promise.all(jobs);
-  }
-
-  /** Tell other nodes to recompute. Fire-and-report: a pub/sub
-   *  failure must not fail the action that already ran locally, so
-   *  it goes to onStoreError instead of throwing. */
-  private async broadcastPublish(query?: string, args?: unknown): Promise<void> {
-    if (!this.stores.pubsub) return;
-    try {
-      await this.stores.pubsub.publish(
-        this.pubsubChannel,
-        JSON.stringify({
-          v: 1,
-          origin: this.nodeId,
-          ...(query !== undefined ? { query } : {}),
-          ...(args !== undefined ? { args } : {}),
+    // Edge auto-publish (fix 4): known public variants refresh even
+    // with zero subscribers, so the CDN copy never goes stale behind
+    // an action/publish. Failures are recorded, never thrown into
+    // the action path.
+    const edgeJobs: Promise<unknown>[] = [];
+    if (query !== undefined && args !== undefined && this.liveHandlers.get(query)?.public) {
+      edgeJobs.push(this.refreshPublicVariant(query, args));
+    } else {
+      for (const variant of this.publicVariants.values()) {
+        if (query !== undefined && variant.query !== query) continue;
+        if (args !== undefined && !deepEqual(variant.args, args)) continue;
+        edgeJobs.push(this.refreshPublicVariant(variant.query, variant.args));
+      }
+    }
+    await Promise.all([
+      ...jobs,
+      ...edgeJobs.map((j) =>
+        j.catch((e) => {
+          this.lastEdgeError = e;
         }),
-      );
-    } catch (e) {
-      this.storeError(e, "pubsub.publish");
-    }
+      ),
+    ]);
   }
 
-  private onRemotePublish(message: string): void {
-    let notice: { origin?: unknown; query?: unknown; args?: unknown };
-    try {
-      notice = JSON.parse(message) as typeof notice;
-    } catch {
-      return; // foreign/malformed traffic on the channel: ignore
+  /* ---------------- edge auto-publish (fix 4) ---------------- */
+
+  /**
+   * Publish one public variant to the edge now (registering it if
+   * new) and return its snapshot info. Unlike the automatic paths,
+   * errors surface to the caller. Returns undefined when the query
+   * is not public or anonymous authorize rejects it.
+   */
+  async publishEdge(query: string, args: unknown = {}): Promise<EdgeSnapshotInfo | undefined> {
+    return this.refreshPublicVariant(query, args ?? {});
+  }
+
+  /** Latest edge snapshot info for a variant, if published. */
+  edgeSnapshot(query: string, args: unknown = {}): EdgeSnapshotInfo | undefined {
+    const variant = this.publicVariants.get(variantKey(query, args ?? {}));
+    if (!variant || !variant.hasData) return undefined;
+    return {
+      query: variant.query,
+      args: clone(variant.args),
+      seq: variant.seq,
+      ...(variant.hash !== undefined ? { hash: variant.hash } : {}),
+      ...(variant.url !== undefined ? { url: variant.url } : {}),
+      data: clone(variant.data),
+    };
+  }
+
+  private refreshPublicVariant(
+    query: string,
+    args: unknown,
+  ): Promise<EdgeSnapshotInfo | undefined> {
+    const handler = this.liveHandlers.get(query);
+    if (!handler?.public) return Promise.resolve(undefined);
+    const key = variantKey(query, args ?? {});
+    let variant = this.publicVariants.get(key);
+    if (!variant) {
+      variant = {
+        query,
+        args: clone(args ?? {}),
+        data: undefined,
+        hasData: false,
+        seq: 0,
+        history: new Map(),
+        chain: Promise.resolve(),
+      };
+      this.publicVariants.set(key, variant);
     }
-    if (!notice || typeof notice !== "object") return;
-    if (notice.origin === this.nodeId) return; // our own echo
-    const query = typeof notice.query === "string" ? notice.query : undefined;
-    // Notices without a query mean "everything"; args only ever
-    // accompany a query (see publish()).
-    void this.publishLocal(query, query === undefined ? undefined : notice.args)
-      .catch((e) => this.storeError(e, "pubsub.recompute"));
+    const run = async (): Promise<EdgeSnapshotInfo | undefined> => {
+      const ctx: HandlerContext = { user: null, sessionId: "edge" };
+      if (handler.authorize) {
+        let ok = false;
+        try {
+          ok = await handler.authorize(ctx, clone(variant.args));
+        } catch {
+          ok = false;
+        }
+        if (!ok) return undefined; // not actually public; publish nothing
+      }
+      const data = clone((await handler.fn(clone(variant.args), ctx)) ?? null);
+      if (variant.hasData && deepEqual(variant.data, data)) {
+        return this.edgeSnapshot(query, variant.args);
+      }
+      const seq = ++this.edgeSeqCounter;
+      let hash: string | undefined;
+      let url: string | undefined;
+      if (this.edgeHook) {
+        const published = await this.edgeHook.publish(query, clone(variant.args), clone(data), { seq });
+        hash = published.hash;
+        url = published.url;
+      }
+      variant.data = data;
+      variant.hasData = true;
+      variant.seq = seq;
+      variant.hash = hash;
+      variant.url = url;
+      variant.history.set(seq, clone(data));
+      while (variant.history.size > this.edgeHistorySize) {
+        const oldest = variant.history.keys().next().value as number;
+        variant.history.delete(oldest);
+      }
+      return this.edgeSnapshot(query, variant.args);
+    };
+    const result = variant.chain.then(run, run);
+    // Keep the chain alive without leaking rejections into it.
+    variant.chain = result.catch(() => undefined);
+    return result;
   }
 
   private recompute(session: Session, sub: Subscription): Promise<void> {
@@ -510,7 +578,6 @@ export class RestlessServer {
 
   /** Start a standalone http+WS server. Port 0 picks a free port. */
   async listen(port: number, host?: string): Promise<{ port: number; close: () => Promise<void> }> {
-    await this.ready();
     const httpServer = createServer((_req, res) => {
       res.writeHead(404, { "content-type": "text/plain" });
       res.end("restless: websocket endpoint is " + this.defaultPath + "\n");
@@ -530,19 +597,9 @@ export class RestlessServer {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    // Persist sessions so another node (or a restarted this node)
-    // can resume them. Stores themselves are caller-owned and are
-    // deliberately NOT closed here.
-    await this.flushStores().catch((e) => this.storeError(e, "session.flush"));
-    if (this.pubsubUnsubscribe) {
-      const unsubscribe = this.pubsubUnsubscribe;
-      this.pubsubUnsubscribe = null;
-      await unsubscribe().catch((e) => this.storeError(e, "pubsub.unsubscribe"));
-    }
     for (const session of this.sessions.values()) {
       if (session.coalesceTimer) clearTimeout(session.coalesceTimer);
       if (session.expiryTimer) clearTimeout(session.expiryTimer);
-      if (session.persistTimer) clearTimeout(session.persistTimer);
       try { session.socket?.close(1001, "server closing"); } catch { /* ignore */ }
     }
     this.sessions.clear();
@@ -598,7 +655,6 @@ export class RestlessServer {
     socket.on("close", () => {
       if (session && session.socket === socket) {
         session.socket = null;
-        this.persistSessionNow(session);
         this.scheduleExpiry(session);
       }
     });
@@ -637,23 +693,12 @@ export class RestlessServer {
     let session: Session | undefined;
     let resumed = false;
     if (frame.sessionId && typeof frame.lastSeq === "number") {
-      let existing = this.sessions.get(frame.sessionId);
-      if (!existing && this.stores.session) {
-        // Created on another node (or before a restart): restore
-        // seq + replay buffer + subscriptions from the shared store.
-        try {
-          const stored = await this.stores.session.get(frame.sessionId);
-          if (stored) existing = this.materializeSession(stored);
-        } catch (e) {
-          this.storeError(e, "session.get");
-        }
-      }
+      const existing = this.sessions.get(frame.sessionId);
       if (existing && frame.lastSeq <= existing.seq) {
         const oldest = existing.buffer.length > 0 ? (existing.buffer[0] as { seq: number }).seq : existing.seq + 1;
         if (frame.lastSeq >= oldest - 1) {
           session = existing;
           resumed = true;
-          this.sessions.set(session.id, session);
         }
       }
     }
@@ -670,7 +715,6 @@ export class RestlessServer {
         socket: null,
         coalesceTimer: null,
         expiryTimer: null,
-        persistTimer: null,
       };
       this.sessions.set(session.id, session);
     }
@@ -699,6 +743,10 @@ export class RestlessServer {
       sessionId: session.id,
       seq: session.seq,
       resumed,
+      // Additive (fix 4): advertise where public snapshots live.
+      ...(this.edgeSnapshotUrlTemplate !== undefined
+        ? { edgeSnapshotUrl: this.edgeSnapshotUrlTemplate }
+        : {}),
     };
     socket.send(JSON.stringify(welcome));
 
@@ -709,106 +757,12 @@ export class RestlessServer {
         }
       }
     }
-    this.persistSessionNow(session);
     return session;
-  }
-
-  /** Rebuild a live Session from its stored form. Socket/timers
-   *  start empty; subscription diffs resume from `lastSent`. */
-  private materializeSession(stored: StoredSession): Session | undefined {
-    if (
-      typeof stored.id !== "string" ||
-      typeof stored.seq !== "number" ||
-      !Array.isArray(stored.buffer) ||
-      !Array.isArray(stored.subscriptions)
-    ) {
-      return undefined; // corrupt/foreign record: fall back to fresh
-    }
-    const subscriptions = new Map<string, Subscription>();
-    for (const sub of stored.subscriptions) {
-      if (!sub || typeof sub.id !== "string" || typeof sub.query !== "string") continue;
-      subscriptions.set(sub.id, {
-        id: sub.id,
-        query: sub.query,
-        args: clone(sub.args ?? {}),
-        latest: clone(sub.lastSent),
-        hasLatest: sub.hasSent === true,
-        lastSent: clone(sub.lastSent),
-        hasSent: sub.hasSent === true,
-        pending: undefined,
-        hasPending: false,
-        pendingSince: 0,
-        chain: Promise.resolve(),
-      });
-    }
-    return {
-      id: stored.id,
-      user: stored.user ?? null,
-      seq: stored.seq,
-      buffer: clone(stored.buffer),
-      subscriptions,
-      socket: null,
-      coalesceTimer: null,
-      expiryTimer: null,
-      persistTimer: null,
-    };
-  }
-
-  /* ---------------- session persistence ---------------- */
-
-  /** Debounced persist: a burst of diffs becomes one store write.
-   *  The crash window this opens is safe — a store record behind
-   *  the client's lastSeq simply fails the resume check and the
-   *  client re-subscribes for fresh snapshots. */
-  private schedulePersist(session: Session): void {
-    if (!this.stores.session || session.persistTimer) return;
-    session.persistTimer = setTimeout(() => {
-      session.persistTimer = null;
-      this.persistSessionNow(session);
-    }, 5);
-    session.persistTimer.unref?.();
-  }
-
-  private persistSessionNow(session: Session): void {
-    const store = this.stores.session;
-    if (!store) return;
-    if (session.persistTimer) {
-      clearTimeout(session.persistTimer);
-      session.persistTimer = null;
-    }
-    let record: StoredSession;
-    try {
-      record = {
-        id: session.id,
-        user: clone(session.user ?? null),
-        seq: session.seq,
-        buffer: clone(session.buffer),
-        subscriptions: [...session.subscriptions.values()].map((sub) => ({
-          id: sub.id,
-          query: sub.query,
-          args: clone(sub.args ?? {}),
-          lastSent: clone(sub.lastSent),
-          hasSent: sub.hasSent,
-        })),
-        ownerNode: this.nodeId,
-        updatedAt: Date.now(),
-      };
-    } catch (e) {
-      // e.g. a non-JSON-serialisable auth user: session stays local.
-      this.storeError(e, "session.serialize");
-      return;
-    }
-    const write = store
-      .set(record, this.sessionTtlMs)
-      .catch((e) => this.storeError(e, "session.set"));
-    this.pendingPersists.add(write);
-    void write.finally(() => this.pendingPersists.delete(write));
   }
 
   private async handleFrame(session: Session, frame: ClientFrame): Promise<void> {
     switch (frame.type) {
       case "ping": {
-        this.schedulePersist(session);
         this.sendRaw(session, { type: "pong", t: frame.t });
         return;
       }
@@ -818,6 +772,16 @@ export class RestlessServer {
         const ctx = { user: session.user, sessionId: session.id };
         await this.checkAuthorize(handler, ctx, frame.args);
         const data = clone((await handler.fn(clone(frame.args ?? {}), ctx)) ?? null);
+        // Fix 4: a public subscription learns/refreshes its edge
+        // variant (so the CDN copy is current and boot history covers
+        // this state). Auto-publish failure never blocks subscribing.
+        if (handler.public) {
+          try {
+            await this.refreshPublicVariant(frame.query, frame.args ?? {});
+          } catch (e) {
+            this.lastEdgeError = e;
+          }
+        }
         const sub: Subscription = {
           id: frame.id,
           query: frame.query,
@@ -832,6 +796,25 @@ export class RestlessServer {
           chain: Promise.resolve(),
         };
         session.subscriptions.set(frame.id, sub);
+        // Fix 4 boot catchup: the client already holds the edge
+        // snapshot at bootSeq; if that state is still in history,
+        // answer with the exact diff to current instead of a full
+        // snapshot (empty patch when already current).
+        const variant =
+          handler.public && frame.bootSeq !== undefined
+            ? this.publicVariants.get(variantKey(frame.query, frame.args ?? {}))
+            : undefined;
+        if (variant && frame.bootSeq !== undefined && variant.history.has(frame.bootSeq)) {
+          const frameOut: DiffFrame = {
+            type: "diff",
+            id: frame.id,
+            seq: ++session.seq,
+            patch: diff(clone(variant.history.get(frame.bootSeq)), clone(data)),
+          };
+          this.bufferFrame(session, frameOut);
+          this.sendRaw(session, frameOut);
+          return;
+        }
         const snapshot: SnapshotFrame = {
           type: "snapshot",
           id: frame.id,
@@ -846,7 +829,6 @@ export class RestlessServer {
       }
       case "unsubscribe": {
         session.subscriptions.delete(frame.id);
-        this.schedulePersist(session);
         return;
       }
       case "action": {
@@ -914,9 +896,6 @@ export class RestlessServer {
     if (!idempotencyKey) return run();
 
     const scope = this.idempotencyScope(ctx, name, idempotencyKey);
-    if (this.stores.idempotency) {
-      return this.executeActionShared(scope, run);
-    }
     const existing = this.idempotency.get(scope);
     if (existing) {
       // Duplicate (settled or still in flight): original result,
@@ -941,57 +920,11 @@ export class RestlessServer {
     }
   }
 
-  /**
-   * Cross-node idempotency: atomically claim the scope in the
-   * shared store, run once, record the result. Duplicates on any
-   * node wait for / return the original result; a failed handler
-   * releases the claim so a retry may succeed (same semantics as
-   * the built-in cache). Claim/read store failures propagate —
-   * failing closed beats running a mutation twice.
-   */
-  private async executeActionShared(
-    scope: string,
-    run: () => Promise<unknown>,
-  ): Promise<unknown> {
-    const store = this.stores.idempotency as NonNullable<RestlessStores["idempotency"]>;
-    const owner = `${this.nodeId}:${randomUUID()}`;
-    // A live owner may legitimately run for the whole pending TTL;
-    // allow that plus a full TTL of grace for its claim to expire
-    // (crashed owner) before giving up.
-    const deadline = Date.now() + this.idempotencyPendingTtlMs * 2 + this.idempotencyPollMs;
-    for (;;) {
-      if (await store.tryClaim(scope, owner, this.idempotencyPendingTtlMs)) {
-        let result: unknown;
-        try {
-          result = await run();
-        } catch (e) {
-          await store.release(scope, owner).catch((err) => this.storeError(err, "idempotency.release"));
-          throw e;
-        }
-        await store
-          .complete(scope, clone(result), this.idempotencyTtlMs)
-          .catch((err) => this.storeError(err, "idempotency.complete"));
-        return clone(result);
-      }
-      const record = await store.get(scope);
-      if (record?.state === "done") return clone(record.result);
-      if (record === null) continue; // released or expired: retry the claim
-      if (Date.now() >= deadline) {
-        throw new RestlessError(
-          "conflict",
-          "an action with this idempotency key is still in progress on another node",
-        );
-      }
-      await new Promise((resolve) => setTimeout(resolve, this.idempotencyPollMs));
-    }
-  }
-
   /* ---------------- sending helpers ---------------- */
 
   private bufferFrame(session: Session, frame: ServerFrame): void {
     session.buffer.push(frame);
     while (session.buffer.length > this.resumeBufferSize) session.buffer.shift();
-    this.schedulePersist(session);
   }
 
   private sendRaw(session: Session, frame: ServerFrame): void {
@@ -1022,21 +955,7 @@ export class RestlessServer {
   private scheduleExpiry(session: Session): void {
     if (session.expiryTimer) clearTimeout(session.expiryTimer);
     session.expiryTimer = setTimeout(() => {
-      if (session.socket) return;
-      this.sessions.delete(session.id);
-      const store = this.stores.session;
-      if (!store) return;
-      // Only delete the shared record if this node still owns it —
-      // another node may have resumed the session in the meantime.
-      void store
-        .get(session.id)
-        .then((stored) => {
-          if (stored && (stored.ownerNode === undefined || stored.ownerNode === this.nodeId)) {
-            return store.delete(session.id);
-          }
-          return undefined;
-        })
-        .catch((e) => this.storeError(e, "session.delete"));
+      if (!session.socket) this.sessions.delete(session.id);
     }, this.sessionTtlMs);
     session.expiryTimer.unref?.();
   }
