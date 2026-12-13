@@ -109,7 +109,7 @@ import type { RestlessStores, StoredSession } from "./stores.js";
 
 /**
  * Pick a content encoding from `Accept-Encoding` (issue #28). Same
- * semantics as @restless/edge's negotiateContentEncoding, duplicated
+ * semantics as @geltraxgt/restless-edge's negotiateContentEncoding, duplicated
  * because neither package depends on the other: q-values honoured,
  * `*` covers unlisted codings, identity acceptable unless refused
  * (`identity;q=0`, or `*;q=0` with no explicit identity entry), ties

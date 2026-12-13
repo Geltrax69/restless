@@ -128,7 +128,7 @@ export interface EdgeOptions {
   latestStaleWhileRevalidate?: number;
   /** Compress chunk responses at/above this many identity bytes when
    * the client accepts br/gzip and the result is smaller. Default
-   * 1024 (matching @restless/server). Infinity/negative disables. */
+   * 1024 (matching @geltraxgt/restless-server). Infinity/negative disables. */
   compressionThresholdBytes?: number;
 }
 
