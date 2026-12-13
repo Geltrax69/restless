@@ -417,3 +417,54 @@ test("bootstrap: HTTP snapshots with rev, per-sub errors, auth, gzip", async () 
     assert.strictEqual(method, 405);
   });
 });
+
+test("bootstrap: br/gzip negotiation honours q-values (issue #28)", async () => {
+  const { server } = boardServer({ compressionThresholdBytes: 64 });
+  server.live("big", () => ({ rows: Array.from({ length: 100 }, (_, i) => `row ${i} ${"x".repeat(40)}`) }));
+  await withServer(server, async (_url, port) => {
+    const postRaw = (acceptEncoding?: string) =>
+      new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>(
+        (resolve, reject) => {
+          const req = request(
+            { host: "127.0.0.1", port, path: "/restless/bootstrap", method: "POST",
+              headers: { "content-type": "application/json",
+                ...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}) } },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (c) => chunks.push(c as Buffer));
+              res.on("end", () => resolve({
+                status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks),
+              }));
+            },
+          );
+          req.on("error", reject);
+          req.end(JSON.stringify({ token: "good", subscriptions: [{ id: "s1", query: "big", args: {} }] }));
+        },
+      );
+    const { brotliDecompressSync, gunzipSync } = await import("node:zlib");
+
+    const identity = await postRaw();
+    assert.strictEqual(identity.status, 200);
+    assert.strictEqual(identity.headers["content-encoding"], undefined);
+    assert.strictEqual(identity.headers["cache-control"], "no-store");
+    assert.match(String(identity.headers.vary), /accept-encoding/);
+
+    const br = await postRaw("gzip, deflate, br");
+    assert.strictEqual(br.headers["content-encoding"], "br", "tie prefers br");
+    assert.ok(br.body.length < identity.body.length / 3);
+    // rev increments per bootstrap call, so compare snapshot payloads.
+    const snapData = (b: Buffer) => JSON.parse(b.toString()).snapshots[0].data;
+    assert.deepStrictEqual(snapData(brotliDecompressSync(br.body)), snapData(identity.body));
+
+    const gzPreferred = await postRaw("br;q=0.5, gzip;q=1");
+    assert.strictEqual(gzPreferred.headers["content-encoding"], "gzip", "higher q wins");
+    assert.deepStrictEqual(snapData(gunzipSync(gzPreferred.body)), snapData(identity.body));
+
+    const refused = await postRaw("gzip;q=0, br;q=0");
+    assert.strictEqual(refused.headers["content-encoding"], undefined, "q=0 refusal honoured");
+    assert.deepStrictEqual(snapData(refused.body), snapData(identity.body));
+
+    const notAcceptable = await postRaw("identity;q=0, gzip;q=0, br;q=0");
+    assert.strictEqual(notAcceptable.status, 406);
+  });
+});

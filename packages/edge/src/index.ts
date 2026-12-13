@@ -9,6 +9,14 @@
  * edge: the handler serves strong ETags, `Cache-Control` with
  * stale-while-revalidate, and 304s on If-None-Match.
  *
+ * Content negotiation (issue #28): the handler negotiates `br` / `gzip` /
+ * `identity` from `Accept-Encoding` (q-values honoured, see
+ * {@link negotiateContentEncoding}), compresses chunks at/above a byte
+ * threshold when that is actually smaller, and serves a per-encoding
+ * strong ETag (`"<hash>"`, `"<hash>-gzip"`, `"<hash>-br"`) with
+ * `Vary: Accept-Encoding`, so a shared cache can never hand compressed
+ * bytes to an identity client (or vice versa) under one validator.
+ *
  * Publishing is synchronous and store-backed (in-memory by default), so
  * `edge.publish(...)` returns its result directly; `await` on it also works.
  *
@@ -23,6 +31,7 @@
  */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 
 /**
  * Patch operations carried by diff chunks. Structurally identical to the
@@ -84,7 +93,9 @@ export interface PublishResult {
   hash: string;
   /** Path the handler serves this chunk at, e.g. `/edge/<hash>`. */
   url: string;
-  /** Strong ETag value, e.g. `"<hash>"` (quotes included). */
+  /** Strong ETag of the identity representation, e.g. `"<hash>"`
+   * (quotes included). Compressed representations served by the
+   * handler carry `"<hash>-gzip"` / `"<hash>-br"` instead. */
   etag: string;
   signature: string;
   chunk: EdgeChunk;
@@ -115,6 +126,10 @@ export interface EdgeOptions {
   latestMaxAge?: number;
   /** stale-while-revalidate for the latest pointer. Default 30. */
   latestStaleWhileRevalidate?: number;
+  /** Compress chunk responses at/above this many identity bytes when
+   * the client accepts br/gzip and the result is smaller. Default
+   * 1024 (matching @restless/server). Infinity/negative disables. */
+  compressionThresholdBytes?: number;
 }
 
 export interface EdgeHandlerOptions {
@@ -123,6 +138,8 @@ export interface EdgeHandlerOptions {
   basePath?: string;
   latestMaxAge?: number;
   latestStaleWhileRevalidate?: number;
+  /** Overrides EdgeOptions.compressionThresholdBytes for this handler. */
+  compressionThresholdBytes?: number;
 }
 
 export interface PublishDiffInput {
@@ -209,6 +226,68 @@ function normaliseBasePath(basePath: string): string {
   return trimmed;
 }
 
+export type ContentEncoding = 'br' | 'gzip' | 'identity';
+
+/**
+ * Pick a content encoding from an `Accept-Encoding` header value.
+ *
+ * Rules (RFC 9110 §12.5.3): explicit tokens carry q-values (default 1);
+ * `*` covers unlisted codings; `identity` is acceptable unless refused
+ * via `identity;q=0` or `*;q=0` with no explicit identity entry.
+ * Among acceptable compressed codings the highest q wins, ties prefer
+ * `br` (smaller for JSON). No header at all means identity (safe for
+ * unknown clients; browsers/fetch always send the header). Returns
+ * null when nothing we can serve is acceptable — the caller answers
+ * 406 rather than sending bytes the client refused.
+ */
+export function negotiateContentEncoding(
+  header: string | string[] | undefined,
+): ContentEncoding | null {
+  if (header === undefined) return 'identity';
+  const value = Array.isArray(header) ? header.join(',') : header;
+  const q = new Map<string, number>();
+  for (const part of value.split(',')) {
+    const [rawName, ...params] = part.split(';');
+    const name = rawName.trim().toLowerCase();
+    if (!name) continue;
+    let quality = 1;
+    for (const param of params) {
+      const eq = param.indexOf('=');
+      if (eq === -1) continue;
+      if (param.slice(0, eq).trim().toLowerCase() === 'q') {
+        const parsed = Number(param.slice(eq + 1).trim());
+        quality = Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : 0;
+      }
+    }
+    q.set(name, quality);
+  }
+  const qualityOf = (name: string): number => {
+    const explicit = q.get(name);
+    if (explicit !== undefined) return explicit;
+    const wildcard = q.get('*');
+    if (name === 'identity') {
+      // Identity is refused only by identity;q=0, or *;q=0 with no
+      // explicit identity entry (handled above).
+      return wildcard === 0 ? 0 : 1;
+    }
+    return wildcard ?? 0;
+  };
+  const compressed = (['br', 'gzip'] as const)
+    .map((name) => ({ name, quality: qualityOf(name) }))
+    .filter((c) => c.quality > 0)
+    .sort((a, b) => b.quality - a.quality); // stable: br stays first on ties
+  if (compressed.length > 0) return compressed[0].name;
+  return qualityOf('identity') > 0 ? 'identity' : null;
+}
+
+function compressChunk(encoding: 'br' | 'gzip', payload: string): Buffer {
+  return encoding === 'br'
+    ? brotliCompressSync(payload, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
+      })
+    : gzipSync(payload, { level: 6 });
+}
+
 function etagMatches(ifNoneMatch: string, etag: string): boolean {
   // If-None-Match is a comma-separated list of entity tags, or "*".
   // Comparison for GET/HEAD is weak, so a W/ prefix still matches.
@@ -271,6 +350,7 @@ export function createEdge(options: EdgeOptions): Edge {
   const defaultBasePath = normaliseBasePath(options.basePath ?? '/edge');
   const defaultLatestMaxAge = options.latestMaxAge ?? 0;
   const defaultLatestSwr = options.latestStaleWhileRevalidate ?? 30;
+  const defaultCompressionThreshold = options.compressionThresholdBytes ?? 1024;
   // Latest snapshot pointer per query+args (canonical-JSON key).
   const latestByKey = new Map<string, PublishResult>();
 
@@ -444,6 +524,13 @@ export function createEdge(options: EdgeOptions): Edge {
       const escapedBase = basePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const route = new RegExp(`(?:^|.*)${escapedBase}/([a-f0-9]{64})$`);
       const latestRoute = new RegExp(`(?:^|.*)${escapedBase}/latest/([^/]+)$`);
+      const compressionThreshold =
+        opts?.compressionThresholdBytes ?? defaultCompressionThreshold;
+      // Compressed variants of immutable chunks, keyed `<hash>:<enc>`.
+      // Safe to cache forever in principle (content-addressed); bounded
+      // anyway so a long-lived handler cannot grow without limit.
+      const variantCache = new Map<string, Buffer>();
+      const VARIANT_CACHE_MAX = 256;
 
       return (req, res) => {
         const sendJson = (
@@ -458,6 +545,84 @@ export function createEdge(options: EdgeOptions): Edge {
             ...headers,
           });
           res.end(req.method === 'HEAD' ? undefined : payload);
+        };
+
+        // Serve one signed chunk (immutable route or latest pointer)
+        // with content negotiation. The ETag is per-encoding: the
+        // compressed bytes are a different representation, so they must
+        // not share the identity strong validator. If-None-Match is
+        // compared against the *selected* encoding's tag — a client
+        // whose Accept-Encoding changed gets a fresh 200, never a 304
+        // for bytes it did not ask for.
+        const serveChunk = (
+          signed: SignedChunk,
+          chunkCacheControl: string,
+          extraHeaders: Record<string, string> = {},
+        ) => {
+          const identity = JSON.stringify(signed);
+          const identityBytes = Buffer.byteLength(identity);
+          let encoding = negotiateContentEncoding(req.headers['accept-encoding']);
+          if (encoding === null) {
+            sendJson(
+              406,
+              {
+                error: 'not_acceptable',
+                message: 'no acceptable content-encoding (offered: br, gzip, identity)',
+              },
+              { 'Cache-Control': 'no-store', Vary: 'Accept-Encoding' },
+            );
+            return;
+          }
+          let body: Buffer | string = identity;
+          if (
+            encoding !== 'identity' &&
+            Number.isFinite(compressionThreshold) &&
+            compressionThreshold >= 0 &&
+            identityBytes >= compressionThreshold
+          ) {
+            const cacheKey = `${signed.hash}:${encoding}`;
+            let compressed = variantCache.get(cacheKey);
+            if (compressed) {
+              variantCache.delete(cacheKey); // LRU touch
+              variantCache.set(cacheKey, compressed);
+            } else {
+              compressed = compressChunk(encoding, identity);
+              variantCache.set(cacheKey, compressed);
+              while (variantCache.size > VARIANT_CACHE_MAX) {
+                const oldest = variantCache.keys().next().value;
+                if (oldest === undefined) break;
+                variantCache.delete(oldest);
+              }
+            }
+            if (compressed.length < identityBytes) {
+              body = compressed;
+            } else {
+              encoding = 'identity'; // compression did not pay; say so
+            }
+          } else {
+            encoding = 'identity';
+          }
+          const etag =
+            encoding === 'identity' ? `"${signed.hash}"` : `"${signed.hash}-${encoding}"`;
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+            ETag: etag,
+            'Cache-Control': chunkCacheControl,
+            Vary: 'Accept-Encoding',
+            ...extraHeaders,
+          };
+          if (encoding !== 'identity') headers['Content-Encoding'] = encoding;
+          const ifNoneMatch = req.headers['if-none-match'];
+          if (typeof ifNoneMatch === 'string' && etagMatches(ifNoneMatch, etag)) {
+            res.writeHead(304, headers);
+            res.end();
+            return;
+          }
+          res.writeHead(200, {
+            ...headers,
+            'Content-Length': Buffer.isBuffer(body) ? body.length : identityBytes,
+          });
+          res.end(req.method === 'HEAD' ? undefined : body);
         };
 
         let pathname: string;
@@ -503,26 +668,11 @@ export function createEdge(options: EdgeOptions): Edge {
             );
             return;
           }
-          const headers = {
-            'Content-Type': 'application/json',
-            ETag: result.etag,
-            'Cache-Control': latestCacheControl,
-            // Where the immutable copy lives, for clients/CDNs that
-            // want to pin this exact generation.
+          // Where the immutable copy lives, for clients/CDNs that
+          // want to pin this exact generation.
+          serveChunk(result.signed, latestCacheControl, {
             'Content-Location': result.url,
-          };
-          const inm = req.headers['if-none-match'];
-          if (typeof inm === 'string' && etagMatches(inm, result.etag)) {
-            res.writeHead(304, headers);
-            res.end();
-            return;
-          }
-          const payload = JSON.stringify(result.signed);
-          res.writeHead(200, {
-            ...headers,
-            'Content-Length': Buffer.byteLength(payload),
           });
-          res.end(req.method === 'HEAD' ? undefined : payload);
           return;
         }
         const match = route.exec(pathname);
@@ -554,24 +704,7 @@ export function createEdge(options: EdgeOptions): Edge {
           );
           return;
         }
-        const etag = `"${hash}"`;
-        const headers = {
-          'Content-Type': 'application/json',
-          ETag: etag,
-          'Cache-Control': cacheControl,
-        };
-        const ifNoneMatch = req.headers['if-none-match'];
-        if (typeof ifNoneMatch === 'string' && etagMatches(ifNoneMatch, etag)) {
-          res.writeHead(304, headers);
-          res.end();
-          return;
-        }
-        const payload = JSON.stringify(signed);
-        res.writeHead(200, {
-          ...headers,
-          'Content-Length': Buffer.byteLength(payload),
-        });
-        res.end(req.method === 'HEAD' ? undefined : payload);
+        serveChunk(signed, cacheControl);
       };
     },
   };

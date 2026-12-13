@@ -1,0 +1,53 @@
+{
+  "workload": "cold public load of a 100-task board snapshot via edge latest pointer; loopback; body bytes only (headers excluded)",
+  "identity": {
+    "status": 200,
+    "encoding": "identity",
+    "bodyBytes": 11481,
+    "vsIdentity": "0% smaller",
+    "firstHitMs": 13.29,
+    "medianLoopbackMs": 0.63,
+    "modelledWireMs": {
+      "400kbps": 229.6,
+      "1.6Mbps": 57.4
+    }
+  },
+  "gzip": {
+    "status": 200,
+    "encoding": "gzip",
+    "bodyBytes": 1238,
+    "vsIdentity": "89.2% smaller",
+    "firstHitMs": 2.35,
+    "medianLoopbackMs": 0.52,
+    "modelledWireMs": {
+      "400kbps": 24.8,
+      "1.6Mbps": 6.2
+    }
+  },
+  "br": {
+    "status": 200,
+    "encoding": "br",
+    "bodyBytes": 964,
+    "vsIdentity": "91.6% smaller",
+    "firstHitMs": 2.65,
+    "medianLoopbackMs": 0.47,
+    "modelledWireMs": {
+      "400kbps": 19.3,
+      "1.6Mbps": 4.8
+    }
+  },
+  "cachedRevalidate304": {
+    "status": 304,
+    "encoding": "br",
+    "bodyBytes": 0,
+    "vsIdentity": "100% smaller",
+    "firstHitMs": 0.92,
+    "medianLoopbackMs": 0.37,
+    "modelledWireMs": {
+      "400kbps": 0,
+      "1.6Mbps": 0
+    },
+    "note": "body bytes; a real cache also saves the origin round trip on immutable chunk URLs (max-age=31536000)"
+  },
+  "notes": "modelledWireMs is bytes/link-rate arithmetic, not measured WAN time. Compression is paid once per chunk+encoding (variant cache), shown in firstHitMs."
+}

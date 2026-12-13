@@ -13,7 +13,8 @@
     "bench": "node bench/bench.mjs",
     "demo": "node apps/demo/dist/server.js",
     "bench:lownet": "node bench/lownet.mjs",
-    "bench:fixes": "node bench/fixes.mjs"
+    "bench:fixes": "node bench/fixes.mjs",
+    "bench:cdn": "node bench/cdn.mjs"
   },
   "devDependencies": {
     "typescript": "^5.6.0",
