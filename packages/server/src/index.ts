@@ -211,6 +211,16 @@ export class RestlessServer {
     return result;
   }
 
+  /** Alias matching the @restless/bridge BridgeServer interface. */
+  async act(
+    name: string,
+    args: unknown = {},
+    ctx: HandlerContext = { user: null, sessionId: "programmatic" },
+    idempotencyKey?: string,
+  ): Promise<unknown> {
+    return this.runAction(name, args, ctx, idempotencyKey);
+  }
+
   /* ---------------- publish ---------------- */
 
   /**
