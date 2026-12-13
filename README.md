@@ -123,6 +123,52 @@ Honest losses and caveats:
   shrink full-payload numbers more than diff numbers. Treat this as a
   relative comparison of shapes, not a production capacity plan.
 
+### Low-internet benchmark
+
+Same board (100 tasks, 5 readers, 20 mutations every 800 ms, writer
+unshaped) through shaped reader links: per-reader TCP proxy with
+token-bucket bandwidth + fixed delay on actual wire bytes
+(`node bench/lownet.mjs`, full data in
+[bench/lownet-results.json](bench/lownet-results.json)). Time-to-visible
+is mutation issued → reader 0 sees the new revision (= stale time);
+it is one-way, so it can be below the profile RTT.
+
+| Link | Restless visible med/p95 | REST polling 500 ms | REST+WS full payload | Restless wire B/mut/reader |
+|---|---|---|---|---|
+| 2G-ish 50 kbps / 300 ms RTT | **180 / 184 ms** | 3,563 / 4,781 ms | 13,474 / 23,716 ms | **148** |
+| 3G 400 kbps / 150 ms | **85 / 88 ms** | 865 / 1,191 ms | 323 / 325 ms | **149** |
+| Slow 4G 1.6 Mbps / 80 ms | **46 / 49 ms** | 476 / 673 ms | 104 / 107 ms | **149** |
+| 3G + reader killed every 4 s | **84 / 503 ms** | 891 / 1,691 ms | 323 / 692 ms | **157** |
+
+More measured behaviour:
+
+- **2G full-payload collapse:** a 12 KB board every 800 ms needs
+  ~120 kbps; on a 50 kbps link the queue grows without bound and
+  readers end up ~24 s stale. Diffs (148 B) never queue.
+- **Idle cost:** 3 s idle = 0 wire bytes Restless and full-WS;
+  polling burned 61 KB (2G) to 307 KB (slow 4G) across 5 readers
+  doing nothing — faster links poll *more* bytes, not fewer.
+- **Resume after missing 5 mutations:** Restless replayed ~0.97 KB
+  (917 ms on 2G, 418 ms 3G, 266 ms slow-4G) vs ~12.3 KB refetch/
+  snapshot for both baselines (2,802 / 903 / 596 ms polling).
+- **Offline queue:** 10 actions queued while severed flushed to all
+  acked+visible in 2,026 ms (2G), 1,056 ms (3G), 807 ms (slow 4G),
+  3,865 wire bytes total. The REST baseline action while severed
+  simply failed — no built-in queue or retry.
+- **Cold start loss:** first board visible was *slower* on Restless
+  (2,977 ms 2G / 717 ms 3G / 311 ms slow-4G) than polling
+  (2,316 / 403 / 145 ms) — hello/auth/subscribe round trips before
+  the snapshot. Initial snapshot size is the same ~12 KB for all;
+  diffs only help after first load.
+
+Simulation limits, stated plainly: userspace shaping, not tc/netem —
+no TCP congestion-control interaction, retransmission, jitter or
+radio behaviour (real 2G/3G usually worse); packet drop is modelled
+as connection severing, testing resume rather than TCP loss recovery;
+each reader gets the full profile bandwidth (per-client link, not a
+shared cell); no TLS or compression; single run per profile, so
+treat small gaps as noise and order-of-magnitude gaps as signal.
+
 ## Migrating from REST (summary)
 
 Pick one polling screen. Its GET handler becomes a `live` query (same
