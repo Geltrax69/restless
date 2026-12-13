@@ -26,6 +26,18 @@
  *   after `coalesceMaxMs`. Never an unbounded queue. Sockets past
  *   the hard cap (default 16 MiB) are closed (1013); the session is
  *   retained so the client can resume.
+ * - Edge auto-publish (fix 4): live queries registered
+ *   `{ public: true }` are republished to the configured edge hook on
+ *   every change (action, publish(), subscribe, publishEdge()), each
+ *   with a server-global publisher `seq`. The welcome frame advertises
+ *   the edge snapshot URL template (`edgeSnapshotUrl`, additive), and
+ *   a subscribe carrying `bootSeq` is answered with a diff from the
+ *   booted snapshot state when the server still holds it, instead of
+ *   a full snapshot. Public data is computed with
+ *   `ctx = { user: null, sessionId: "edge" }`: a public query must
+ *   return the same value for everyone — never mark per-user data
+ *   public. If `authorize` rejects the anonymous ctx, nothing is
+ *   published to the edge for that variant.
  */
 
 import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
@@ -63,6 +75,46 @@ export type AuthorizeFn = (
 
 export interface HandlerOptions {
   authorize?: AuthorizeFn;
+  /**
+   * Public query (fix 4): auto-publish every change to the edge hook
+   * (see RestlessServerOptions.edge) as a signed snapshot chunk, and
+   * allow clients to boot from that snapshot + diff-catch-up by seq.
+   * The value must be identical for every viewer; it is computed with
+   * an anonymous ctx for the edge. Never set this on per-user data.
+   */
+  public?: boolean;
+  /** Args variants to seed/track for edge publishing before any
+   * subscriber arrives, e.g. `[{}]` or `[{ board: 1 }, { board: 2 }]`.
+   * Variants are also learned from subscriptions and publishEdge(). */
+  publicArgs?: unknown[];
+}
+
+/**
+ * Edge auto-publish hook (structural; `@restless/edge`'s
+ * `createEdgeAutoPublisher(edge, { baseUrl })` satisfies it, so the
+ * server needs no runtime dependency on the edge package).
+ */
+export interface EdgePublishHook {
+  publish(
+    query: string,
+    args: unknown,
+    data: unknown,
+    opts: { seq: number },
+  ): { hash: string; url: string } | Promise<{ hash: string; url: string }>;
+  /** Snapshot URL template advertised in welcome.edgeSnapshotUrl,
+   * e.g. "https://cdn.example/edge/latest/{query}?args={args}". */
+  snapshotUrlTemplate?: string;
+}
+
+/** Current edge state of one public query+args variant. */
+export interface EdgeSnapshotInfo {
+  query: string;
+  args: unknown;
+  /** Publisher seq of the latest published state. */
+  seq: number;
+  hash?: string;
+  url?: string;
+  data: unknown;
 }
 
 export type LiveFn = (args: never, ctx: HandlerContext) => unknown;
@@ -85,6 +137,13 @@ export interface RestlessServerOptions {
   coalesceMaxMs?: number;
   /** Default upgrade path for attach()/listen(). Default "/restless". */
   path?: string;
+  /** Edge auto-publish hook for `{ public: true }` live queries. */
+  edge?: EdgePublishHook;
+  /** Override the snapshot URL template advertised in the welcome
+   * frame (defaults to the hook's snapshotUrlTemplate). */
+  edgeSnapshotUrl?: string;
+  /** Boot states kept per public variant for diff catchup. Default 100. */
+  edgeHistorySize?: number;
 }
 
 interface Subscription {
@@ -119,6 +178,33 @@ interface Session {
 interface Handler {
   fn: (args: unknown, ctx: HandlerContext) => unknown;
   authorize?: AuthorizeFn;
+  public?: boolean;
+}
+
+interface PublicVariant {
+  query: string;
+  args: unknown;
+  /** Latest published state; undefined until first publish. */
+  data: unknown;
+  hasData: boolean;
+  seq: number;
+  hash?: string;
+  url?: string;
+  /** seq -> state, bounded, for bootSeq diff catchup. */
+  history: Map<number, unknown>;
+  /** Serialises refreshes of this variant. */
+  chain: Promise<unknown>;
+}
+
+/** Stable key for query+args (sorted object keys, JSON values only). */
+function variantKey(query: string, args: unknown): string {
+  const encode = (v: unknown): string => {
+    if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+    if (Array.isArray(v)) return `[${v.map(encode).join(",")}]`;
+    const keys = Object.keys(v as Record<string, unknown>).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${encode((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  };
+  return `${query}\n${encode(args ?? {})}`;
 }
 
 interface IdempotencyEntry {
@@ -147,6 +233,13 @@ export class RestlessServer {
   private readonly hardBackpressureBytes: number;
   private readonly coalesceMaxMs: number;
   private readonly defaultPath: string;
+  private readonly edgeHook?: EdgePublishHook;
+  private readonly edgeSnapshotUrlTemplate?: string;
+  private readonly edgeHistorySize: number;
+  private publicVariants = new Map<string, PublicVariant>();
+  private edgeSeqCounter = 0;
+  /** Last auto-publish failure (auto paths never break actions). */
+  lastEdgeError: unknown = null;
 
   constructor(options: RestlessServerOptions = {}) {
     this.authFn = options.auth;
@@ -157,13 +250,31 @@ export class RestlessServer {
     this.hardBackpressureBytes = options.hardBackpressureBytes ?? 16 * 1024 * 1024;
     this.coalesceMaxMs = options.coalesceMaxMs ?? 1000;
     this.defaultPath = options.path ?? DEFAULT_PATH;
+    this.edgeHook = options.edge;
+    this.edgeSnapshotUrlTemplate =
+      options.edgeSnapshotUrl ?? options.edge?.snapshotUrlTemplate;
+    this.edgeHistorySize = options.edgeHistorySize ?? 100;
   }
 
   /* ---------------- registration ---------------- */
 
   live<A = never>(name: string, fn: (args: A, ctx: HandlerContext) => unknown, opts: HandlerOptions = {}): this {
     if (this.liveHandlers.has(name)) throw new Error(`live query "${name}" already registered`);
-    this.liveHandlers.set(name, { fn: fn as Handler["fn"], authorize: opts.authorize });
+    this.liveHandlers.set(name, {
+      fn: fn as Handler["fn"],
+      authorize: opts.authorize,
+      public: opts.public === true,
+    });
+    if (opts.public && opts.publicArgs) {
+      for (const args of opts.publicArgs) {
+        // Seed the edge before any subscriber arrives. Fire-and-forget
+        // here (registration is sync); publishEdge() is the awaitable,
+        // error-surfacing form.
+        void this.refreshPublicVariant(name, args ?? {}).catch((e) => {
+          this.lastEdgeError = e;
+        });
+      }
+    }
     return this;
   }
 
@@ -237,7 +348,115 @@ export class RestlessServer {
         jobs.push(this.recompute(session, sub));
       }
     }
-    await Promise.all(jobs);
+    // Edge auto-publish (fix 4): known public variants refresh even
+    // with zero subscribers, so the CDN copy never goes stale behind
+    // an action/publish. Failures are recorded, never thrown into
+    // the action path.
+    const edgeJobs: Promise<unknown>[] = [];
+    if (query !== undefined && args !== undefined && this.liveHandlers.get(query)?.public) {
+      edgeJobs.push(this.refreshPublicVariant(query, args));
+    } else {
+      for (const variant of this.publicVariants.values()) {
+        if (query !== undefined && variant.query !== query) continue;
+        if (args !== undefined && !deepEqual(variant.args, args)) continue;
+        edgeJobs.push(this.refreshPublicVariant(variant.query, variant.args));
+      }
+    }
+    await Promise.all([
+      ...jobs,
+      ...edgeJobs.map((j) =>
+        j.catch((e) => {
+          this.lastEdgeError = e;
+        }),
+      ),
+    ]);
+  }
+
+  /* ---------------- edge auto-publish (fix 4) ---------------- */
+
+  /**
+   * Publish one public variant to the edge now (registering it if
+   * new) and return its snapshot info. Unlike the automatic paths,
+   * errors surface to the caller. Returns undefined when the query
+   * is not public or anonymous authorize rejects it.
+   */
+  async publishEdge(query: string, args: unknown = {}): Promise<EdgeSnapshotInfo | undefined> {
+    return this.refreshPublicVariant(query, args ?? {});
+  }
+
+  /** Latest edge snapshot info for a variant, if published. */
+  edgeSnapshot(query: string, args: unknown = {}): EdgeSnapshotInfo | undefined {
+    const variant = this.publicVariants.get(variantKey(query, args ?? {}));
+    if (!variant || !variant.hasData) return undefined;
+    return {
+      query: variant.query,
+      args: clone(variant.args),
+      seq: variant.seq,
+      ...(variant.hash !== undefined ? { hash: variant.hash } : {}),
+      ...(variant.url !== undefined ? { url: variant.url } : {}),
+      data: clone(variant.data),
+    };
+  }
+
+  private refreshPublicVariant(
+    query: string,
+    args: unknown,
+  ): Promise<EdgeSnapshotInfo | undefined> {
+    const handler = this.liveHandlers.get(query);
+    if (!handler?.public) return Promise.resolve(undefined);
+    const key = variantKey(query, args ?? {});
+    let variant = this.publicVariants.get(key);
+    if (!variant) {
+      variant = {
+        query,
+        args: clone(args ?? {}),
+        data: undefined,
+        hasData: false,
+        seq: 0,
+        history: new Map(),
+        chain: Promise.resolve(),
+      };
+      this.publicVariants.set(key, variant);
+    }
+    const run = async (): Promise<EdgeSnapshotInfo | undefined> => {
+      const ctx: HandlerContext = { user: null, sessionId: "edge" };
+      if (handler.authorize) {
+        let ok = false;
+        try {
+          ok = await handler.authorize(ctx, clone(variant.args));
+        } catch {
+          ok = false;
+        }
+        if (!ok) return undefined; // not actually public; publish nothing
+      }
+      const data = clone((await handler.fn(clone(variant.args), ctx)) ?? null);
+      if (variant.hasData && deepEqual(variant.data, data)) {
+        return this.edgeSnapshot(query, variant.args);
+      }
+      const seq = ++this.edgeSeqCounter;
+      let hash: string | undefined;
+      let url: string | undefined;
+      if (this.edgeHook) {
+        const published = await this.edgeHook.publish(query, clone(variant.args), clone(data), { seq });
+        hash = published.hash;
+        url = published.url;
+      }
+      variant.data = data;
+      variant.hasData = true;
+      variant.seq = seq;
+      variant.hash = hash;
+      variant.url = url;
+      variant.history.set(seq, clone(data));
+      while (variant.history.size > this.edgeHistorySize) {
+        const oldest = variant.history.keys().next().value as number;
+        variant.history.delete(oldest);
+      }
+      return this.edgeSnapshot(query, variant.args);
+    };
+    const result = variant.chain.then(run, run);
+    // Keep the chain alive without leaking rejections into it.
+    variant.chain = result.catch(() => undefined);
+    return result;
   }
 
   private recompute(session: Session, sub: Subscription): Promise<void> {
@@ -524,6 +743,10 @@ export class RestlessServer {
       sessionId: session.id,
       seq: session.seq,
       resumed,
+      // Additive (fix 4): advertise where public snapshots live.
+      ...(this.edgeSnapshotUrlTemplate !== undefined
+        ? { edgeSnapshotUrl: this.edgeSnapshotUrlTemplate }
+        : {}),
     };
     socket.send(JSON.stringify(welcome));
 
@@ -549,6 +772,16 @@ export class RestlessServer {
         const ctx = { user: session.user, sessionId: session.id };
         await this.checkAuthorize(handler, ctx, frame.args);
         const data = clone((await handler.fn(clone(frame.args ?? {}), ctx)) ?? null);
+        // Fix 4: a public subscription learns/refreshes its edge
+        // variant (so the CDN copy is current and boot history covers
+        // this state). Auto-publish failure never blocks subscribing.
+        if (handler.public) {
+          try {
+            await this.refreshPublicVariant(frame.query, frame.args ?? {});
+          } catch (e) {
+            this.lastEdgeError = e;
+          }
+        }
         const sub: Subscription = {
           id: frame.id,
           query: frame.query,
@@ -563,6 +796,25 @@ export class RestlessServer {
           chain: Promise.resolve(),
         };
         session.subscriptions.set(frame.id, sub);
+        // Fix 4 boot catchup: the client already holds the edge
+        // snapshot at bootSeq; if that state is still in history,
+        // answer with the exact diff to current instead of a full
+        // snapshot (empty patch when already current).
+        const variant =
+          handler.public && frame.bootSeq !== undefined
+            ? this.publicVariants.get(variantKey(frame.query, frame.args ?? {}))
+            : undefined;
+        if (variant && frame.bootSeq !== undefined && variant.history.has(frame.bootSeq)) {
+          const frameOut: DiffFrame = {
+            type: "diff",
+            id: frame.id,
+            seq: ++session.seq,
+            patch: diff(clone(variant.history.get(frame.bootSeq)), clone(data)),
+          };
+          this.bufferFrame(session, frameOut);
+          this.sendRaw(session, frameOut);
+          return;
+        }
         const snapshot: SnapshotFrame = {
           type: "snapshot",
           id: frame.id,

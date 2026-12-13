@@ -141,3 +141,28 @@ test("frame parsers accept contract shapes and reject garbage", () => {
     assert.throws(() => parseServerFrame(badFrame), RestlessError);
   }
 });
+
+test("fix4 additive fields: subscribe.bootSeq + welcome.edgeSnapshotUrl parse and validate", () => {
+  const sub = parseClientFrame({ type: "subscribe", id: "1", query: "board", args: {}, bootSeq: 7 });
+  assert.strictEqual(sub.type === "subscribe" ? sub.bootSeq : null, 7);
+  const welcome = parseServerFrame({
+    type: "welcome", sessionId: "s", seq: 0, resumed: false,
+    edgeSnapshotUrl: "https://cdn.example/edge/latest/{query}?args={args}",
+  });
+  assert.strictEqual(
+    welcome.type === "welcome" ? welcome.edgeSnapshotUrl : null,
+    "https://cdn.example/edge/latest/{query}?args={args}",
+  );
+  assert.throws(
+    () => parseClientFrame({ type: "subscribe", id: "1", query: "board", args: {}, bootSeq: -1 }),
+    RestlessError,
+  );
+  assert.throws(
+    () => parseClientFrame({ type: "subscribe", id: "1", query: "board", args: {}, bootSeq: 1.5 }),
+    RestlessError,
+  );
+  assert.throws(
+    () => parseServerFrame({ type: "welcome", sessionId: "s", seq: 0, resumed: false, edgeSnapshotUrl: 42 }),
+    RestlessError,
+  );
+});

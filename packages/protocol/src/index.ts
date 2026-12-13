@@ -262,6 +262,12 @@ export interface SubscribeFrame {
   id: string;
   query: string;
   args: unknown;
+  /**
+   * Additive (fix 4): publisher seq of an edge snapshot the client
+   * already booted from. When the server still holds that state it
+   * answers with a diff from it instead of a full snapshot.
+   */
+  bootSeq?: number;
 }
 export interface UnsubscribeFrame {
   type: "unsubscribe";
@@ -285,6 +291,14 @@ export interface WelcomeFrame {
   sessionId: string;
   seq: number;
   resumed: boolean;
+  /**
+   * Additive (fix 4): edge snapshot URL template for public queries,
+   * e.g. "https://cdn.example/edge/latest/{query}?args={args}".
+   * Clients substitute {query}/{args} (URI-encoded) to boot a replica
+   * from the CDN before/alongside subscribing. Absent when the server
+   * has no edge publisher configured.
+   */
+  edgeSnapshotUrl?: string;
 }
 export interface SnapshotFrame {
   type: "snapshot";
@@ -346,6 +360,9 @@ export function parseClientFrame(raw: unknown): ClientFrame {
     }
     case "subscribe": {
       if (typeof r.id !== "string" || typeof r.query !== "string") bad("subscribe needs string id and query");
+      if (r.bootSeq !== undefined && (typeof r.bootSeq !== "number" || !Number.isInteger(r.bootSeq) || r.bootSeq < 0)) {
+        bad("subscribe.bootSeq must be a non-negative integer");
+      }
       return r as unknown as SubscribeFrame;
     }
     case "unsubscribe": {
@@ -376,6 +393,9 @@ export function parseServerFrame(raw: unknown): ServerFrame {
     case "welcome": {
       if (typeof r.sessionId !== "string" || typeof r.seq !== "number" || typeof r.resumed !== "boolean") {
         bad("welcome needs sessionId, seq, resumed");
+      }
+      if (r.edgeSnapshotUrl !== undefined && typeof r.edgeSnapshotUrl !== "string") {
+        bad("welcome.edgeSnapshotUrl must be a string");
       }
       return r as unknown as WelcomeFrame;
     }
