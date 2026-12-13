@@ -1,4 +1,6 @@
-# Restless
+# Restless Protocol
+
+> **Restless Protocol by GeltraxGT.** Not affiliated with ReadMe's Restless (restless.ai).
 
 **No REST, no cache, no polling.** Subscribe to state; the server pushes
 diffs. One WebSocket, named live queries, named actions with idempotency
