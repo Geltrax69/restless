@@ -54,6 +54,10 @@ export interface StoredSubscription {
 /** A resumable session as persisted in a {@link SessionStore}. */
 export interface StoredSession {
   id: string;
+  /** Opaque resume token (issue #15); lets a hello carrying both
+   *  sessionId and resumeToken resume across nodes. Optional for
+   *  records written before it existed. */
+  resumeToken?: string;
   /** Whatever `auth` returned. Must be JSON-serialisable to share. */
   user: unknown;
   /** Last seq issued on this session. */

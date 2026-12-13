@@ -25,6 +25,19 @@ call resolves.
 
 Built in:
 
+- **Cold start** — hello may piggyback subscriptions + a resume
+  token; snapshots ride the first `welcome` frame. Optional HTTP
+  bootstrap at `POST /restless/bootstrap` (served by `listen()`;
+  with `attach()` route `server.handleBootstrap(req, res)` first)
+  returns rev-stamped snapshots a client can render while the
+  socket connects. Options: `bootstrapPath`, `bootstrapCorsOrigin`,
+  `maxBootstrapBodyBytes`, `maxSubscriptionsPerHello`.
+- **Bulk** — negotiated sessions coalesce diffs over
+  `batchWindowMs` (default 4) into one `batch` frame, zlib-compress
+  payloads at/above `compressionThresholdBytes` (default 1024), and
+  replace near-document diffs (`bulkSnapshotRatio` default 0.85)
+  with snapshots. Old clients get the original frame shapes.
+
 - **Resume** — sessions survive disconnects (default 10 min). A hello
   with `sessionId`+`lastSeq` replays missed frames from a bounded
   ring buffer (default 1000, `resumeBufferSize`); if it no longer
@@ -42,22 +55,21 @@ Built in:
   (1013) and the session retained for resume. No unbounded queues.
 - **Programmatic access** (for bridges): `server.query(name, args, ctx)`,
   `server.runAction(name, args, ctx, idempotencyKey?)` (publishes
-  diffs), `hasLive/hasAction/liveNames/actionNames`, and
-  `registry()` (names + optional handler
-  `description`/`inputSchema`/`outputSchema`, for bridge OpenAPI
-  generation). Authorize is still enforced. Handler ctx is
-  `{ user, sessionId }`.
-- **Dev debug endpoint (off by default)** — `debug: true | { token?, user?, path? }`
-  mounts `/__restless/debug` in `listen()` (with `attach()`, mount
-  `server.debugHandler()` yourself): index of live/actions, HTTP
-  query/action, and frame-log export (`GET …/frames`, JSONL).
-  Enabling it logs a loud warning; never enable it in production.
-  Frame recording (bounded ring, hello tokens redacted) is on with
-  `debug`, or alone via `frameLog: true | capacity`;
-  `frameLog()` / `exportFrameLog()` / `clearFrameLog()` read it.
-  Pairs with `restless query|action|tail|inspect|replay`.
+  diffs), `hasLive/hasAction/liveNames/actionNames`. Authorize is
+  still enforced. Handler ctx is `{ user, sessionId }`.
 
-Limits, honestly: single-process, in-memory sessions/idempotency
-(no cross-instance fan-out); every action recomputes every
-subscription (fine for small state, not a query planner); live
-handlers that throw keep their last state until the next publish.
+Multi-node (opt-in): pass shared `stores` — session, idempotency
+and pubsub interfaces in `@restless/server/stores`, in-memory
+implementations via `createMemoryStores()`, Redis via
+`createRedisStores()` in `@restless/server/redis` (ioredis is an
+optional peer, dynamically imported). Publish fan-out, cross-node
+action dedupe and cross-node session resume then work behind a
+load balancer; see `docs/multi-node.md`. Without stores, behaviour
+is the single-process original, unchanged.
+
+Limits, honestly: every action recomputes every subscription
+(fine for small state, not a query planner); live handlers that
+throw keep their last state until the next publish; app state is
+not replicated between nodes (handlers must share a database);
+the Redis adapter is unit-tested against a mocked client —
+UNVERIFIED against a live Redis.
