@@ -66,7 +66,7 @@ npm install &amp;&amp; npm run build &amp;&amp; npm run demo</code>, then open
   <div>
     <p><strong>Server</strong> — declare state and writes:</p>
     <pre><code>import { createRestlessServer }
-  from '@restless/server';
+  from '@geltraxgt/restless-server';
 
 const restless = createRestlessServer({
   auth: (token) =&gt; verifyToken(token),
@@ -84,7 +84,7 @@ await restless.listen(4731);</code></pre>
   <div>
     <p><strong>Client</strong> — subscribe and call:</p>
     <pre><code>import { RestlessClient }
-  from '@restless/client';
+  from '@geltraxgt/restless-client';
 
 const client = new RestlessClient(
   'wss://example.com/restless', { token });
@@ -142,16 +142,16 @@ most interactive apps, not all of them.</p>
 
 <h2>Packages</h2>
 <div class="grid">
-  <div class="card"><h3>@restless/protocol + client + server</h3>
+  <div class="card"><h3>@geltraxgt/restless-protocol + client + server</h3>
     <p>Frames, diff/patch, live replicas, offline outbox, reconnect with resume,
        idempotency dedupe, backpressure by coalescing. React hook included.</p></div>
-  <div class="card"><h3>@restless/edge</h3>
+  <div class="card"><h3>@geltraxgt/restless-edge</h3>
     <p>Public live queries as signed, content-addressed snapshot/diff chunks for
        CDNs — ETag, stale-while-revalidate, HMAC verification.</p></div>
-  <div class="card"><h3>@restless/blob</h3>
+  <div class="card"><h3>@geltraxgt/restless-blob</h3>
     <p>Chunked resumable uploads/downloads with sha256 content addressing,
        dedupe, and HTTP Range. Documents reference <code>blob:sha256:…</code>.</p></div>
-  <div class="card"><h3>@restless/bridge + cli</h3>
+  <div class="card"><h3>@geltraxgt/restless-bridge + cli</h3>
     <p>HTTP queries/actions behind API keys and scopes, a deduped webhook inbox
        that publishes diffs, OpenAPI import — plus <code>restless init/dev/doctor/inspect/replay</code>.</p></div>
 </div>

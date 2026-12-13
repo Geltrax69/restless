@@ -1,7 +1,7 @@
 /**
- * React binding for @restless/client. React is an optional peer:
- * importing @restless/client does not pull this in; import the hook
- * explicitly from "@restless/client/react".
+ * React binding for @geltraxgt/restless-client. React is an optional peer:
+ * importing @geltraxgt/restless-client does not pull this in; import the hook
+ * explicitly from "@geltraxgt/restless-client/react".
  *
  *   const tasks = useLive<Task[]>(client, "tasks", {});
  *   if (tasks === undefined) return <p>loading…</p>;

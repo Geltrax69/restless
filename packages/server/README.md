@@ -1,10 +1,10 @@
-# @restless/server
+# @geltraxgt/restless-server
 
 Live queries + actions over one WebSocket. No REST, no polling:
 clients subscribe to state, the server pushes diffs.
 
 ```ts
-import { createRestlessServer } from "@restless/server";
+import { createRestlessServer } from "@geltraxgt/restless-server";
 
 const server = createRestlessServer({
   auth: (token) => users[token] ?? null, // null = unauthorized
@@ -71,9 +71,9 @@ Built in:
   Pairs with `restless query|action|tail|inspect|replay`.
 
 Multi-node (opt-in): pass shared `stores` — session, idempotency
-and pubsub interfaces in `@restless/server/stores`, in-memory
+and pubsub interfaces in `@geltraxgt/restless-server/stores`, in-memory
 implementations via `createMemoryStores()`, Redis via
-`createRedisStores()` in `@restless/server/redis` (ioredis is an
+`createRedisStores()` in `@geltraxgt/restless-server/redis` (ioredis is an
 optional peer, dynamically imported). Publish fan-out, cross-node
 action dedupe and cross-node session resume then work behind a
 load balancer; see `docs/multi-node.md`. Without stores, behaviour

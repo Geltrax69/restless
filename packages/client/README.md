@@ -1,9 +1,9 @@
-# @restless/client
+# @geltraxgt/restless-client
 
 Live replica + offline outbox over one WebSocket.
 
 ```ts
-import { RestlessClient } from "@restless/client";
+import { RestlessClient } from "@geltraxgt/restless-client";
 // In Node pass a WebSocket impl (browsers use the global):
 import { WebSocket } from "ws";
 
@@ -58,6 +58,6 @@ await client.doIt("toggleTask", { id: task.id }); // alias for call()
 React (optional peer, not required by the core client):
 
 ```tsx
-import { useLive } from "@restless/client/react";
+import { useLive } from "@geltraxgt/restless-client/react";
 const tasks = useLive<Task[]>(client, "tasks", {}); // undefined while loading
 ```

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert";
 import { createServer, get } from "node:http";
 import { WebSocket } from "ws";
-import { applyPatch, type ServerFrame } from "@restless/protocol";
+import { applyPatch, type ServerFrame } from "@geltraxgt/restless-protocol";
 import {
   createRestlessServer,
   expressAdapter,

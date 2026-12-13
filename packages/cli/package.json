@@ -1,6 +1,25 @@
 {
-  "name": "@restless/cli",
+  "name": "@geltraxgt/restless-cli",
   "version": "0.1.0",
+  "description": "Restless CLI: restless init / dev / doctor / inspect / replay / query / action / tail",
+  "license": "MIT",
+  "author": "Lalit Singh",
+  "homepage": "https://github.com/GeltraxGT/restless#readme",
+  "bugs": {
+    "url": "https://github.com/GeltraxGT/restless/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GeltraxGT/restless.git",
+    "directory": "packages/cli"
+  },
+  "keywords": [
+    "restless",
+    "realtime",
+    "websocket",
+    "live-queries",
+    "cli"
+  ],
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -10,15 +29,26 @@
       "import": "./dist/src/index.js"
     }
   },
+  "bin": {
+    "restless": "bin/restless.mjs"
+  },
+  "files": [
+    "dist/src",
+    "bin"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test dist/test/*.test.js"
+    "test": "node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
     "ws": "^8.18.0"
-  },
-  "bin": {
-    "restless": "bin/restless.mjs"
   },
   "devDependencies": {
     "@types/ws": "^8.5.12"

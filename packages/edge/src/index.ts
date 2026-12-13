@@ -1,5 +1,5 @@
 /**
- * @restless/edge — public live queries as signed, content-addressed chunks.
+ * @geltraxgt/restless-edge — public live queries as signed, content-addressed chunks.
  *
  * A snapshot (or diff against an earlier snapshot) of a public query is
  * serialised as canonical JSON, addressed by its sha256 (the content-
@@ -26,7 +26,7 @@
  * pointer with revalidation cache headers (ETag + max-age=0 + SWR),
  * while the content-addressed chunk URL it points at stays immutable
  * and aggressively cacheable. `createEdgeAutoPublisher` adapts an edge
- * to the hook `@restless/server` calls on every public-query change,
+ * to the hook `@geltraxgt/restless-server` calls on every public-query change,
  * and advertises the snapshot URL template for the welcome frame.
  */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
@@ -35,7 +35,7 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:z
 
 /**
  * Patch operations carried by diff chunks. Structurally identical to the
- * `PatchOp` type in @restless/protocol, so patches produced there can be
+ * `PatchOp` type in @geltraxgt/restless-protocol, so patches produced there can be
  * published here without conversion. Declared locally so this package has
  * no runtime dependency on the protocol package.
  */
@@ -717,7 +717,7 @@ export function createEdge(options: EdgeOptions): Edge {
 /* ------------------------------------------------------------------ */
 
 /**
- * The hook `@restless/server` calls for public queries. Declared
+ * The hook `@geltraxgt/restless-server` calls for public queries. Declared
  * structurally here (and again in the server package) so neither
  * package needs a runtime dependency on the other.
  */

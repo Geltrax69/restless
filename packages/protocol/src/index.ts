@@ -1,5 +1,5 @@
 /**
- * @restless/protocol — wire format for Restless, protocol version 1.
+ * @geltraxgt/restless-protocol — wire format for Restless, protocol version 1.
  *
  * JSON frames over a single WebSocket. Every server *data* frame
  * (welcome / snapshot / diff / ack) carries a monotonically increasing

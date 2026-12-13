@@ -3,7 +3,7 @@ import assert from "node:assert";
 import { get, request } from "node:http";
 import { inflateSync } from "node:zlib";
 import { WebSocket } from "ws";
-import { applyPatch, type ServerFrame } from "@restless/protocol";
+import { applyPatch, type ServerFrame } from "@geltraxgt/restless-protocol";
 import { createRestlessServer, type RestlessServer } from "../src/index.js";
 
 /* Raw frame-level client (same shape as server.test.ts). */

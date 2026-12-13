@@ -13,7 +13,7 @@ import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRestlessServer } from '@restless/server';
+import { createRestlessServer } from '@geltraxgt/restless-server';
 
 const here = dirname(fileURLToPath(import.meta.url)); // apps/demo/dist
 const demoRoot = join(here, '..'); // apps/demo
@@ -96,7 +96,7 @@ restless.action('delete', (a: unknown, b: unknown) => {
 });
 
 // --- static hosting: the page, plus the built client/protocol packages so
-// the browser can import @restless/client via an import map. ---
+// the browser can import @geltraxgt/restless-client via an import map. ---
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -156,7 +156,7 @@ httpServer.listen(port, () => {
   const clientBuilt = existsSync(join(vendorRoots.client, 'src', 'index.js'));
   console.log(`Restless demo: http://localhost:${port}  (ws path /restless, token "demo")`);
   if (!clientBuilt) {
-    console.log('note: @restless/client dist not found — run `npm run build` first; ' +
+    console.log('note: @geltraxgt/restless-client dist not found — run `npm run build` first; ' +
       'the page will fall back to speaking the raw protocol.');
   }
 });

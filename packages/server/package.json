@@ -1,6 +1,25 @@
 {
-  "name": "@restless/server",
+  "name": "@geltraxgt/restless-server",
   "version": "0.1.0",
+  "description": "Restless server: live queries and actions over one WebSocket, sessions, idempotency, backpressure coalescing",
+  "license": "MIT",
+  "author": "Lalit Singh",
+  "homepage": "https://github.com/GeltraxGT/restless#readme",
+  "bugs": {
+    "url": "https://github.com/GeltraxGT/restless/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GeltraxGT/restless.git",
+    "directory": "packages/server"
+  },
+  "keywords": [
+    "restless",
+    "realtime",
+    "websocket",
+    "live-queries",
+    "server"
+  ],
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -18,16 +37,23 @@
       "import": "./dist/src/redis.js"
     }
   },
+  "files": [
+    "dist/src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p ../protocol/tsconfig.json && tsc -p tsconfig.json",
-    "test": "node --test dist/test/*.test.js"
+    "test": "node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@restless/protocol": "*",
+    "@geltraxgt/restless-protocol": "^0.1.0",
     "ws": "^8.18.0"
-  },
-  "devDependencies": {
-    "@types/ws": "^8.5.0"
   },
   "peerDependencies": {
     "ioredis": "^5.0.0"
@@ -36,5 +62,8 @@
     "ioredis": {
       "optional": true
     }
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.0"
   }
 }

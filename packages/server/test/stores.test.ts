@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import { WebSocket } from "ws";
-import { applyPatch, type DiffFrame, type ServerFrame } from "@restless/protocol";
+import { applyPatch, type DiffFrame, type ServerFrame } from "@geltraxgt/restless-protocol";
 import { createRestlessServer, createMemoryStores, type RestlessServer } from "../src/index.js";
 import {
   MemoryIdempotencyStore,

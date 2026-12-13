@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import { WebSocket } from "ws";
-import { createRestlessServer, RestlessError, type RestlessServer } from "@restless/server";
+import { createRestlessServer, RestlessError, type RestlessServer } from "@geltraxgt/restless-server";
 import {
   RestlessClient,
   type StorageAdapter,
