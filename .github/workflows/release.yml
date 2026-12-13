@@ -1,0 +1,44 @@
+name: Release
+# Publish @geltraxgt/restless-* to npm on a version tag (v0.1.0, ...).
+# Manual dispatch runs build + tests + pack check only; publishing is
+# gated to tag refs. Requires the NPM_TOKEN secret (see RELEASING.md).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write # npm provenance attestation
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - run: npm install
+      - run: npm run build
+      - run: npm run test --workspaces --if-present
+      - name: Tag must match every package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          for d in protocol server client edge blob bridge cli; do
+            v=$(node -p "require('./packages/$d/package.json').version")
+            if [ "$v" != "$tag" ]; then
+              echo "packages/$d is $v, tag is $tag" >&2; exit 1
+            fi
+          done
+      - name: Verify tarball contents (npm pack --dry-run)
+        run: node scripts/pack-check.mjs
+      - name: Publish to npm with provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # Dependency order: protocol first, then its dependents.
+          for d in protocol server client edge blob bridge cli; do
+            npm publish --workspace "packages/$d" --access public --provenance
+          done
