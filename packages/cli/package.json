@@ -14,8 +14,13 @@
     "build": "tsc -p tsconfig.json",
     "test": "node --test dist/test/*.test.js"
   },
-  "dependencies": {},
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
   "bin": {
-    "restless": "dist/src/index.js"
+    "restless": "bin/restless.mjs"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.12"
   }
 }
