@@ -12,7 +12,8 @@
     "test": "npm run build && npm run test --workspaces --if-present",
     "bench": "node bench/bench.mjs",
     "demo": "node apps/demo/dist/server.js",
-    "bench:lownet": "node bench/lownet.mjs"
+    "bench:lownet": "node bench/lownet.mjs",
+    "bench:fixes": "node bench/fixes.mjs"
   },
   "devDependencies": {
     "typescript": "^5.6.0",

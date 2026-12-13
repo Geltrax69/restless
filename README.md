@@ -73,7 +73,7 @@ in. React users get `useLive(client, query, args)` from `@restless/client`.
 | `@restless/edge` | Public queries auto-published as signed content-addressed chunks for CDNs (ETag, SWR, HMAC); clients boot from the snapshot + diff-catch-up by seq |
 | `@restless/blob` | Chunked resumable uploads/downloads, sha256 refs, dedupe, Range |
 | `@restless/bridge` | HTTP queries/actions with API keys+scopes+rate limit, webhook inbox, OpenAPI import |
-| `@restless/cli` | `restless init / dev / doctor / inspect / replay` |
+| `@restless/cli` | `restless init / dev / doctor / inspect / replay / query / action / tail` |
 
 Public read-mostly queries can skip the cold-start snapshot: mark them
 `{ public: true }`, pass `edge: createEdgeAutoPublisher(edge, { baseUrl })`
@@ -162,11 +162,10 @@ More measured behaviour:
   acked+visible in 2,026 ms (2G), 1,056 ms (3G), 807 ms (slow 4G),
   3,865 wire bytes total. The REST baseline action while severed
   simply failed — no built-in queue or retry.
-- **Cold start loss:** first board visible was *slower* on Restless
-  (2,977 ms 2G / 717 ms 3G / 311 ms slow-4G) than polling
+- **Cold start loss (pre-fix):** first board visible was *slower* on
+  Restless (2,977 ms 2G / 717 ms 3G / 311 ms slow-4G) than polling
   (2,316 / 403 / 145 ms) — hello/auth/subscribe round trips before
-  the snapshot. Initial snapshot size is the same ~12 KB for all;
-  diffs only help after first load.
+  the snapshot. The fixes below address exactly this.
 
 Simulation limits, stated plainly: userspace shaping, not tc/netem —
 no TCP congestion-control interaction, retransmission, jitter or
@@ -175,6 +174,65 @@ as connection severing, testing resume rather than TCP loss recovery;
 each reader gets the full profile bandwidth (per-client link, not a
 shared cell); no TLS or compression; single run per profile, so
 treat small gaps as noise and order-of-magnitude gaps as signal.
+
+### Weakness fixes, before/after
+
+The tables above are the pre-fix baseline. `npm run bench:fixes`
+([bench/fixes.mjs](bench/fixes.mjs), full data in
+[bench/fixes-results.json](bench/fixes-results.json)) re-measures the
+same board after the cold-start, bulk, edge, stores and debug/bridge
+fixes. Cold start is first-visible (live callback / first GET) with
+`live()` registered before `connect()`, 5 readers on shaped links;
+the old path re-measured in the same harness (piggyback/compression
+off) lands within ~1% of the pre-fix medians.
+
+| Link | Restless before | Polling | Piggyback hello | + HTTP bootstrap | Edge boot (cold cache) |
+|---|---|---|---|---|---|
+| 2G 50 kbps / 300 ms | 2,977 ms | 2,299 ms | 1,013 ms | **632 ms** | 2,386 ms |
+| 3G 400 kbps / 150 ms | 717 ms | 402 ms | **386 ms** | **206 ms** | 422 ms |
+| Slow 4G 1.6 Mbps / 80 ms | 311 ms | 146 ms | 223 ms | **103 ms** | 156 ms |
+
+Wire bytes down per reader for that first board: piggyback ~1.9 KB
+(zlib-negotiated snapshot in the welcome frame), bootstrap ~3.3 KB
+(HTTP snapshot + socket racing), edge boot ~13.3 KB (uncompressed
+origin snapshot — the edge handler does not gzip; a CDN would
+compress and cache), polling ~12.3 KB.
+
+- **Bulk:** 10 full-board rewrites went from 10,874 B/mutation/reader
+  (worse than polling's 1,299 B) to **990 B** (polling re-measured
+  1,300 B) via batch frames, zlib compression and bulk-diff-to-
+  snapshot substitution; with compression/substitution off it is
+  10,792 B again, so the win is the negotiation, not the workload.
+  A 50-action burst collapses to 2 emits per reader.
+- **Edge:** public queries auto-publish on every change; clients
+  boot from the CDN snapshot and diff-catch-up by publisher seq
+  (piggybacked `bootSeq` answers inside the welcome frame). Cold
+  origin fetch of the 12,326 B snapshot is ~1 ms loopback; ETag
+  revalidation is 304 / 0 B. Cold-cache edge boot on 2G still loses
+  to piggyback+compression — it wins when cached or rendered before
+  the socket opens.
+- **Multi-node:** pluggable session/idempotency/pubsub stores
+  (in-memory default, Redis adapter) fan publish notices across
+  nodes, dedupe idempotency keys across nodes (handler ran once for
+  the same key on both nodes), and resume sessions across nodes.
+  Two-node action→visible on the other node: 7 ms median/p95
+  (shared in-memory stores, one process; **live Redis UNVERIFIED**,
+  adapter is mock-tested only). See
+  [docs/multi-node.md](docs/multi-node.md).
+- **Debug/bridge:** `restless query/action/tail` against a running
+  server (127–138 ms per CLI invocation including Node spawn; tail
+  first frame 123 ms), dev-only debug endpoint with frame log
+  (tokens redacted), bridge OpenAPI generation (5 paths, 12 ms),
+  CORS and webhook HMAC. Bridge HTTP query/action: ~1 ms median
+  loopback.
+
+Remaining losses, honestly: piggyback alone still loses cold start
+to one polling GET on slow-4G (WS handshake RTTs) — bootstrap is
+what wins every profile, at ~1.8× piggyback's wire bytes; polling
+bytes keep dropping as its interval grows (coalescing) while
+staleness grows with it; edge publisher seq and server `rev` are
+per-node clocks, so multi-node edge auto-publish is last-writer-wins
+at the edge, uncoordinated.
 
 ## Migrating from REST (summary)
 
@@ -188,9 +246,11 @@ right: public cacheable reads → `@restless/edge`, partners/scripts →
 
 ## Limits
 
-- **Single process.** Sessions, subscriptions, replay buffers and the
-  idempotency cache are in-memory. No cross-instance fan-out yet; sticky
-  sessions only, and `publish()` reaches clients on that instance.
+- **Multi-node needs shared stores.** Default is single-process
+  in-memory; pass `stores` (session/idempotency/pubsub, Redis adapter
+  available) for cross-node fan-out, resume and dedupe. Live Redis is
+  UNVERIFIED (mock-tested adapter). Edge publisher seq and server
+  `rev` remain per-node clocks.
 - **Recompute is O(document)** per affected subscription per action. No
   incremental view maintenance; keep live functions cheap or cached.
 - **State, not events.** Slow clients coalesce diffs and may skip
@@ -206,13 +266,12 @@ right: public cacheable reads → `@restless/edge`, partners/scripts →
 
 ## Roadmap
 
-- Shared pub/sub so `publish()` fans out across instances; externalised
-  session/idempotency storage.
 - Per-subscription recompute scheduling and result sharing for identical
   query+args across sessions.
-- Binary frame option and built-in compression negotiation.
+- Binary frame option.
 - Presence/awareness primitives on top of live queries.
 - More bridge importers and a hosted frame-log inspector.
+- Coordinated multi-node edge publishing (shared publisher seq).
 
 ## Credits
 

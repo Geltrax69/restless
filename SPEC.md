@@ -365,6 +365,8 @@ function). The replica is seeded and emitted from the HTTP snapshot,
 then `subscribe` carries `bootSeq`; when the server still holds that
 state (bounded history, default 100 per variant) it replies with a
 diff to current — empty when already current — instead of a snapshot.
+An already-booted subscription piggybacked on `hello` carries
+`bootSeq` there instead and the diff rides `welcome.diffs`.
 Unknown/evicted `bootSeq`, boot fetch failure, query/args mismatch, or
 chunk hash mismatch all fall back to a normal snapshot. Limits:
 variants are learned from `publicArgs`, subscriptions, and
@@ -409,8 +411,9 @@ bump the version; changing the meaning of an existing field does.
 The cold-start/bulk extensions are additive and negotiated:
 new client ↔ old server falls back to subscribe frames and plain
 diffs; old client ↔ new server receives the original frame shapes
-(no batch/compressed frames, no bulk substitution, no `rev`, exact
-original welcome) because it offered no capabilities.
+(no batch/compressed frames, no bulk substitution, no `rev`; welcome
+keeps its original shape plus `edgeSnapshotUrl` when an edge
+publisher is configured) because it offered no capabilities.
 
 ## Security notes
 

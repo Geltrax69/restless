@@ -114,6 +114,14 @@ the factory created/duplicated).
   unsubscribed during a mutation misses the notice; its clients
   converge on the next publish/action for that query, or on
   reconnect/resume. There is no replay log for notices.
+- **Edge publisher seq and server `rev` are per-node clocks.**
+  With shared stores, sessions persist their `resumeToken` too, so a
+  hello carrying sessionId + resumeToken resumes across nodes. But
+  edge auto-publish from several nodes is uncoordinated (each node
+  has its own seq counter/history; last writer wins at the edge),
+  and bootstrap `rev` reconciliation is only meaningful against the
+  node that issued it. Run edge publishing from one node, or accept
+  last-writer-wins.
 - Ordering: notices carry no sequence; two mutations racing on
   different nodes can recompute in either order on a third node,
   but every recompute reads current shared state, so replicas
