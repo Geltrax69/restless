@@ -339,3 +339,191 @@ test('createEdgeAutoPublisher adapts edge to the server hook shape', () => {
   const pathOnly = createEdgeAutoPublisher(createEdge({ secret: SECRET }));
   assert.equal(pathOnly.snapshotUrlTemplate, '/edge/latest/{query}?args={args}');
 });
+
+// --- issue #28: gzip/br content negotiation ---
+
+import { request as httpRequest } from 'node:http';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
+import { negotiateContentEncoding } from '../src/index.js';
+
+interface RawResponse {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: Buffer;
+}
+function rawGet(url: string, headers: Record<string, string> = {}, method = 'GET'): Promise<RawResponse> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(url, { method, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c) => chunks.push(c as Buffer));
+      res.on('end', () =>
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }),
+      );
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+const bigBoard = {
+  tasks: Array.from({ length: 100 }, (_, i) => ({
+    id: `t-${i}`,
+    title: `Task ${i} with a realistic title`,
+    column: ['todo', 'doing', 'done'][i % 3],
+    assignee: 'team',
+  })),
+};
+
+async function withEdgeServer(
+  edgeOpts: Parameters<typeof createEdge>[0],
+  fn: (base: string, edge: ReturnType<typeof createEdge>) => Promise<void>,
+): Promise<void> {
+  const edge = createEdge(edgeOpts);
+  const srv = createServer(edge.handler());
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = srv.address();
+    assert.ok(address && typeof address === 'object');
+    await fn(`http://127.0.0.1:${address.port}`, edge);
+  } finally {
+    srv.close();
+  }
+}
+
+test('negotiateContentEncoding: q-values, wildcard, identity refusal', () => {
+  assert.equal(negotiateContentEncoding(undefined), 'identity');
+  assert.equal(negotiateContentEncoding('gzip'), 'gzip');
+  assert.equal(negotiateContentEncoding('gzip, deflate, br'), 'br', 'tie prefers br');
+  assert.equal(negotiateContentEncoding('br;q=0.5, gzip;q=1'), 'gzip', 'higher q wins');
+  assert.equal(negotiateContentEncoding('br;q=0, gzip'), 'gzip', 'q=0 refusal honoured');
+  assert.equal(negotiateContentEncoding('gzip;q=0'), 'identity');
+  assert.equal(negotiateContentEncoding('identity'), 'identity');
+  assert.equal(negotiateContentEncoding('*'), 'br');
+  assert.equal(negotiateContentEncoding('*;q=0, identity'), 'identity');
+  assert.equal(negotiateContentEncoding('*;q=0'), null, '*;q=0 also refuses identity');
+  assert.equal(negotiateContentEncoding('identity;q=0, gzip;q=0, br;q=0'), null);
+  assert.equal(negotiateContentEncoding('identity;q=0, *;q=0.5'), 'br');
+  assert.equal(negotiateContentEncoding('GZIP'), 'gzip', 'case-insensitive');
+  assert.equal(negotiateContentEncoding(['gzip', 'br']), 'br', 'array header joined');
+});
+
+test('handler compresses big chunks: gzip/br round-trip, per-encoding ETag, Vary', async () => {
+  await withEdgeServer({ secret: SECRET }, async (base, edge) => {
+    const pub = edge.publish('board', { room: 'lobby' }, bigBoard, { seq: 1 });
+    const url = `${base}${pub.url}`;
+
+    const identity = await rawGet(url);
+    assert.equal(identity.status, 200);
+    assert.equal(identity.headers['content-encoding'], undefined);
+    assert.equal(identity.headers.etag, `"${pub.hash}"`);
+    assert.equal(identity.headers.vary, 'Accept-Encoding');
+    assert.ok(identity.body.length > 4096, `identity is board-sized (${identity.body.length}B)`);
+
+    for (const [ae, enc, decode] of [
+      ['gzip', 'gzip', gunzipSync],
+      ['br', 'br', brotliDecompressSync],
+      ['gzip, deflate, br', 'br', brotliDecompressSync],
+    ] as const) {
+      const res = await rawGet(url, { 'accept-encoding': ae });
+      assert.equal(res.status, 200, ae);
+      assert.equal(res.headers['content-encoding'], enc, ae);
+      assert.equal(res.headers.etag, `"${pub.hash}-${enc}"`, ae);
+      assert.equal(res.headers.vary, 'Accept-Encoding', ae);
+      assert.equal(Number(res.headers['content-length']), res.body.length, ae);
+      assert.ok(res.body.length < identity.body.length / 3, `${enc} much smaller`);
+      assert.deepEqual(decode(res.body), identity.body, `${enc} round-trips to identity`);
+      assert.equal(edge.verify(JSON.parse(decode(res.body).toString())), true);
+    }
+
+    // Refused encodings are never sent.
+    const refused = await rawGet(url, { 'accept-encoding': 'gzip;q=0, br;q=0' });
+    assert.equal(refused.headers['content-encoding'], undefined);
+    assert.equal(refused.headers.etag, `"${pub.hash}"`);
+    const notAcceptable = await rawGet(url, {
+      'accept-encoding': 'identity;q=0, gzip;q=0, br;q=0',
+    });
+    assert.equal(notAcceptable.status, 406);
+    assert.equal(notAcceptable.headers['cache-control'], 'no-store');
+  });
+});
+
+test('304 is per-encoding: matching tag 304s, other-encoding tag gets 200', async () => {
+  await withEdgeServer({ secret: SECRET }, async (base, edge) => {
+    const pub = edge.publish('board', {}, bigBoard, { seq: 1 });
+    const url = `${base}${pub.url}`;
+
+    const gz = await rawGet(url, { 'accept-encoding': 'gzip' });
+    const gzEtag = gz.headers.etag as string;
+    const revalidated = await rawGet(url, {
+      'accept-encoding': 'gzip',
+      'if-none-match': gzEtag,
+    });
+    assert.equal(revalidated.status, 304);
+    assert.equal(revalidated.headers.etag, gzEtag);
+    assert.equal(revalidated.headers['content-encoding'], 'gzip');
+    assert.equal(revalidated.headers.vary, 'Accept-Encoding');
+    assert.match(revalidated.headers['cache-control'] as string, /max-age=31536000/);
+    assert.equal(revalidated.body.length, 0);
+
+    // Identity validator + gzip request: different representation, no 304.
+    const crossed = await rawGet(url, {
+      'accept-encoding': 'gzip',
+      'if-none-match': `"${pub.hash}"`,
+    });
+    assert.equal(crossed.status, 200);
+    assert.equal(crossed.headers['content-encoding'], 'gzip');
+
+    // Weak form of the selected encoding's tag still matches.
+    const weak = await rawGet(url, {
+      'accept-encoding': 'br',
+      'if-none-match': `W/"${pub.hash}-br"`,
+    });
+    assert.equal(weak.status, 304);
+  });
+});
+
+test('latest pointer compresses too; small chunks and disabled threshold stay identity', async () => {
+  await withEdgeServer({ secret: SECRET }, async (base, edge) => {
+    const pub = edge.publish('board', { room: 'lobby' }, bigBoard, { seq: 3 });
+    const latestUrl = `${base}${edge.snapshotUrl('board', { room: 'lobby' })}`;
+    const res = await rawGet(latestUrl, { 'accept-encoding': 'br' });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['content-encoding'], 'br');
+    assert.equal(res.headers.etag, `"${pub.hash}-br"`);
+    assert.equal(res.headers['content-location'], pub.url);
+    assert.equal(
+      res.headers['cache-control'],
+      'public, max-age=0, stale-while-revalidate=30',
+    );
+    const revalidated = await rawGet(latestUrl, {
+      'accept-encoding': 'br',
+      'if-none-match': `"${pub.hash}-br"`,
+    });
+    assert.equal(revalidated.status, 304);
+    assert.equal(revalidated.body.length, 0);
+
+    // Below the 1024 B threshold: identity even when br is offered.
+    const small = edge.publish('board', { room: 'tiny' }, { n: 1 }, { seq: 4 });
+    const smallRes = await rawGet(`${base}${small.url}`, { 'accept-encoding': 'br' });
+    assert.equal(smallRes.headers['content-encoding'], undefined);
+    assert.equal(smallRes.headers.etag, `"${small.hash}"`);
+
+    // HEAD on a compressed variant: same headers/length, no body.
+    const head = await rawGet(`${base}${pub.url}`, { 'accept-encoding': 'gzip' }, 'HEAD');
+    const get = await rawGet(`${base}${pub.url}`, { 'accept-encoding': 'gzip' });
+    assert.equal(head.status, 200);
+    assert.equal(head.headers['content-encoding'], 'gzip');
+    assert.equal(head.headers['content-length'], get.headers['content-length']);
+    assert.equal(head.body.length, 0);
+  });
+
+  await withEdgeServer(
+    { secret: SECRET, compressionThresholdBytes: Infinity },
+    async (base, edge) => {
+      const pub = edge.publish('board', {}, bigBoard, { seq: 1 });
+      const res = await rawGet(`${base}${pub.url}`, { 'accept-encoding': 'br, gzip' });
+      assert.equal(res.headers['content-encoding'], undefined);
+      assert.equal(res.headers.etag, `"${pub.hash}"`);
+    },
+  );
+});
