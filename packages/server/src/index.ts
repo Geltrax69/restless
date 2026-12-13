@@ -19,6 +19,12 @@
  *   the handler. Scope is user-id (when auth provides one) + action
  *   name + key, so a resend after a lost session still dedupes for
  *   authenticated users; anonymous dedupe is per-session.
+ * - Multi-node (opt-in): pass shared `stores` (session /
+ *   idempotency / pubsub — see ./stores.ts and
+ *   `@restless/server/redis`) and every node fans publish notices
+ *   out to the others, dedupes actions across nodes, and can resume
+ *   sessions created elsewhere. Without stores, behaviour is the
+ *   single-process in-memory original, unchanged.
  * - Backpressure: if a socket's bufferedAmount exceeds the threshold
  *   (default 1 MiB), diffs for that socket are coalesced — only the
  *   latest state per subscription is kept, and one diff (from the
@@ -49,6 +55,23 @@ import {
 
 export { RestlessError } from "@restless/protocol";
 export type { RestlessErrorCode } from "@restless/protocol";
+export {
+  MemoryIdempotencyStore,
+  MemoryPubSub,
+  MemorySessionStore,
+  createMemoryStores,
+} from "./stores.js";
+export type {
+  IdempotencyRecord,
+  IdempotencyStore,
+  PubSubHandler,
+  PubSubStore,
+  RestlessStores,
+  SessionStore,
+  StoredSession,
+  StoredSubscription,
+} from "./stores.js";
+import type { RestlessStores, StoredSession } from "./stores.js";
 
 export interface HandlerContext {
   /** Whatever `auth(token)` returned (null when no auth configured). */
@@ -85,6 +108,34 @@ export interface RestlessServerOptions {
   coalesceMaxMs?: number;
   /** Default upgrade path for attach()/listen(). Default "/restless". */
   path?: string;
+  /**
+   * Shared stores for multi-node deployments. Any subset may be
+   * supplied; omitted stores keep the single-node in-memory
+   * behaviour. See docs/multi-node.md. The server never closes
+   * stores it was given — their lifecycle is the caller's.
+   */
+  stores?: RestlessStores;
+  /** Identity of this node in pub/sub notices and store records.
+   *  Default: a random UUID per server instance. */
+  nodeId?: string;
+  /** Pub/sub channel for publish fan-out. Default "restless:publish". */
+  pubsubChannel?: string;
+  /** How long a settled idempotency result is kept in a shared
+   *  store. Default 1 hour. (Built-in cache: `idempotencyCacheSize`.) */
+  idempotencyTtlMs?: number;
+  /** How long a shared-store idempotency claim may stay pending
+   *  before another node may take it over. Must exceed your longest
+   *  handler runtime. Default 30 s. */
+  idempotencyPendingTtlMs?: number;
+  /** Poll interval while waiting on another node's pending
+   *  idempotency claim. Default 15 ms. */
+  idempotencyPollMs?: number;
+  /** Called when a store operation fails in a place where the
+   *  request itself can still succeed (session persistence, pub/sub
+   *  broadcast, recording a settled result). Default: swallowed.
+   *  Idempotency claim/read failures are NOT swallowed — the action
+   *  fails closed rather than risk running twice. */
+  onStoreError?: (error: unknown, operation: string) => void;
 }
 
 interface Subscription {
@@ -114,6 +165,7 @@ interface Session {
   socket: WebSocket | null;
   coalesceTimer: ReturnType<typeof setTimeout> | null;
   expiryTimer: ReturnType<typeof setTimeout> | null;
+  persistTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface Handler {
@@ -147,6 +199,16 @@ export class RestlessServer {
   private readonly hardBackpressureBytes: number;
   private readonly coalesceMaxMs: number;
   private readonly defaultPath: string;
+  private readonly stores: RestlessStores;
+  private readonly nodeId: string;
+  private readonly pubsubChannel: string;
+  private readonly idempotencyTtlMs: number;
+  private readonly idempotencyPendingTtlMs: number;
+  private readonly idempotencyPollMs: number;
+  private readonly onStoreError?: RestlessServerOptions["onStoreError"];
+  private pubsubReady: Promise<void> | null = null;
+  private pubsubUnsubscribe: (() => Promise<void>) | null = null;
+  private pendingPersists = new Set<Promise<void>>();
 
   constructor(options: RestlessServerOptions = {}) {
     this.authFn = options.auth;
@@ -157,6 +219,53 @@ export class RestlessServer {
     this.hardBackpressureBytes = options.hardBackpressureBytes ?? 16 * 1024 * 1024;
     this.coalesceMaxMs = options.coalesceMaxMs ?? 1000;
     this.defaultPath = options.path ?? DEFAULT_PATH;
+    this.stores = options.stores ?? {};
+    this.nodeId = options.nodeId ?? randomUUID();
+    this.pubsubChannel = options.pubsubChannel ?? "restless:publish";
+    this.idempotencyTtlMs = options.idempotencyTtlMs ?? 60 * 60 * 1000;
+    this.idempotencyPendingTtlMs = options.idempotencyPendingTtlMs ?? 30 * 1000;
+    this.idempotencyPollMs = options.idempotencyPollMs ?? 15;
+    this.onStoreError = options.onStoreError;
+    if (this.stores.pubsub) {
+      // Subscribe eagerly so notices are not missed between
+      // construction and listen(); listen() and ready() await this.
+      const pubsub = this.stores.pubsub;
+      this.pubsubReady = pubsub
+        .subscribe(this.pubsubChannel, (message) => this.onRemotePublish(message))
+        .then((unsubscribe) => {
+          this.pubsubUnsubscribe = unsubscribe;
+        });
+      // Avoid an unhandled rejection if nobody awaits ready();
+      // awaiters of pubsubReady still see the failure.
+      this.pubsubReady.catch(() => { /* surfaced via ready()/listen() */ });
+    }
+  }
+
+  /** Resolves once the pub/sub subscription (if any) is live, so
+   *  this node cannot miss another node's publish notices.
+   *  `listen()` already awaits it; call it yourself when using
+   *  `attach()` or programmatic-only access. */
+  async ready(): Promise<void> {
+    if (this.pubsubReady) await this.pubsubReady;
+  }
+
+  /** Flush pending session-store writes. Useful before shutdown
+   *  and in tests; `close()` calls it too. */
+  async flushStores(): Promise<void> {
+    for (const session of this.sessions.values()) {
+      if (session.persistTimer) {
+        clearTimeout(session.persistTimer);
+        session.persistTimer = null;
+        this.persistSessionNow(session);
+      }
+    }
+    await Promise.all([...this.pendingPersists]);
+  }
+
+  private storeError(error: unknown, operation: string): void {
+    try {
+      this.onStoreError?.(error, operation);
+    } catch { /* a broken error handler must not break the server */ }
   }
 
   /* ---------------- registration ---------------- */
@@ -229,6 +338,12 @@ export class RestlessServer {
    * with args, only subscriptions whose args deep-equal them.
    */
   async publish(query?: string, args?: unknown): Promise<void> {
+    await this.publishLocal(query, args);
+    await this.broadcastPublish(query, args);
+  }
+
+  /** Recompute only this node's subscriptions (no fan-out). */
+  private async publishLocal(query?: string, args?: unknown): Promise<void> {
     const jobs: Promise<void>[] = [];
     for (const session of this.sessions.values()) {
       for (const sub of session.subscriptions.values()) {
@@ -238,6 +353,42 @@ export class RestlessServer {
       }
     }
     await Promise.all(jobs);
+  }
+
+  /** Tell other nodes to recompute. Fire-and-report: a pub/sub
+   *  failure must not fail the action that already ran locally, so
+   *  it goes to onStoreError instead of throwing. */
+  private async broadcastPublish(query?: string, args?: unknown): Promise<void> {
+    if (!this.stores.pubsub) return;
+    try {
+      await this.stores.pubsub.publish(
+        this.pubsubChannel,
+        JSON.stringify({
+          v: 1,
+          origin: this.nodeId,
+          ...(query !== undefined ? { query } : {}),
+          ...(args !== undefined ? { args } : {}),
+        }),
+      );
+    } catch (e) {
+      this.storeError(e, "pubsub.publish");
+    }
+  }
+
+  private onRemotePublish(message: string): void {
+    let notice: { origin?: unknown; query?: unknown; args?: unknown };
+    try {
+      notice = JSON.parse(message) as typeof notice;
+    } catch {
+      return; // foreign/malformed traffic on the channel: ignore
+    }
+    if (!notice || typeof notice !== "object") return;
+    if (notice.origin === this.nodeId) return; // our own echo
+    const query = typeof notice.query === "string" ? notice.query : undefined;
+    // Notices without a query mean "everything"; args only ever
+    // accompany a query (see publish()).
+    void this.publishLocal(query, query === undefined ? undefined : notice.args)
+      .catch((e) => this.storeError(e, "pubsub.recompute"));
   }
 
   private recompute(session: Session, sub: Subscription): Promise<void> {
@@ -359,6 +510,7 @@ export class RestlessServer {
 
   /** Start a standalone http+WS server. Port 0 picks a free port. */
   async listen(port: number, host?: string): Promise<{ port: number; close: () => Promise<void> }> {
+    await this.ready();
     const httpServer = createServer((_req, res) => {
       res.writeHead(404, { "content-type": "text/plain" });
       res.end("restless: websocket endpoint is " + this.defaultPath + "\n");
@@ -378,9 +530,19 @@ export class RestlessServer {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    // Persist sessions so another node (or a restarted this node)
+    // can resume them. Stores themselves are caller-owned and are
+    // deliberately NOT closed here.
+    await this.flushStores().catch((e) => this.storeError(e, "session.flush"));
+    if (this.pubsubUnsubscribe) {
+      const unsubscribe = this.pubsubUnsubscribe;
+      this.pubsubUnsubscribe = null;
+      await unsubscribe().catch((e) => this.storeError(e, "pubsub.unsubscribe"));
+    }
     for (const session of this.sessions.values()) {
       if (session.coalesceTimer) clearTimeout(session.coalesceTimer);
       if (session.expiryTimer) clearTimeout(session.expiryTimer);
+      if (session.persistTimer) clearTimeout(session.persistTimer);
       try { session.socket?.close(1001, "server closing"); } catch { /* ignore */ }
     }
     this.sessions.clear();
@@ -436,6 +598,7 @@ export class RestlessServer {
     socket.on("close", () => {
       if (session && session.socket === socket) {
         session.socket = null;
+        this.persistSessionNow(session);
         this.scheduleExpiry(session);
       }
     });
@@ -474,12 +637,23 @@ export class RestlessServer {
     let session: Session | undefined;
     let resumed = false;
     if (frame.sessionId && typeof frame.lastSeq === "number") {
-      const existing = this.sessions.get(frame.sessionId);
+      let existing = this.sessions.get(frame.sessionId);
+      if (!existing && this.stores.session) {
+        // Created on another node (or before a restart): restore
+        // seq + replay buffer + subscriptions from the shared store.
+        try {
+          const stored = await this.stores.session.get(frame.sessionId);
+          if (stored) existing = this.materializeSession(stored);
+        } catch (e) {
+          this.storeError(e, "session.get");
+        }
+      }
       if (existing && frame.lastSeq <= existing.seq) {
         const oldest = existing.buffer.length > 0 ? (existing.buffer[0] as { seq: number }).seq : existing.seq + 1;
         if (frame.lastSeq >= oldest - 1) {
           session = existing;
           resumed = true;
+          this.sessions.set(session.id, session);
         }
       }
     }
@@ -496,6 +670,7 @@ export class RestlessServer {
         socket: null,
         coalesceTimer: null,
         expiryTimer: null,
+        persistTimer: null,
       };
       this.sessions.set(session.id, session);
     }
@@ -534,12 +709,106 @@ export class RestlessServer {
         }
       }
     }
+    this.persistSessionNow(session);
     return session;
+  }
+
+  /** Rebuild a live Session from its stored form. Socket/timers
+   *  start empty; subscription diffs resume from `lastSent`. */
+  private materializeSession(stored: StoredSession): Session | undefined {
+    if (
+      typeof stored.id !== "string" ||
+      typeof stored.seq !== "number" ||
+      !Array.isArray(stored.buffer) ||
+      !Array.isArray(stored.subscriptions)
+    ) {
+      return undefined; // corrupt/foreign record: fall back to fresh
+    }
+    const subscriptions = new Map<string, Subscription>();
+    for (const sub of stored.subscriptions) {
+      if (!sub || typeof sub.id !== "string" || typeof sub.query !== "string") continue;
+      subscriptions.set(sub.id, {
+        id: sub.id,
+        query: sub.query,
+        args: clone(sub.args ?? {}),
+        latest: clone(sub.lastSent),
+        hasLatest: sub.hasSent === true,
+        lastSent: clone(sub.lastSent),
+        hasSent: sub.hasSent === true,
+        pending: undefined,
+        hasPending: false,
+        pendingSince: 0,
+        chain: Promise.resolve(),
+      });
+    }
+    return {
+      id: stored.id,
+      user: stored.user ?? null,
+      seq: stored.seq,
+      buffer: clone(stored.buffer),
+      subscriptions,
+      socket: null,
+      coalesceTimer: null,
+      expiryTimer: null,
+      persistTimer: null,
+    };
+  }
+
+  /* ---------------- session persistence ---------------- */
+
+  /** Debounced persist: a burst of diffs becomes one store write.
+   *  The crash window this opens is safe — a store record behind
+   *  the client's lastSeq simply fails the resume check and the
+   *  client re-subscribes for fresh snapshots. */
+  private schedulePersist(session: Session): void {
+    if (!this.stores.session || session.persistTimer) return;
+    session.persistTimer = setTimeout(() => {
+      session.persistTimer = null;
+      this.persistSessionNow(session);
+    }, 5);
+    session.persistTimer.unref?.();
+  }
+
+  private persistSessionNow(session: Session): void {
+    const store = this.stores.session;
+    if (!store) return;
+    if (session.persistTimer) {
+      clearTimeout(session.persistTimer);
+      session.persistTimer = null;
+    }
+    let record: StoredSession;
+    try {
+      record = {
+        id: session.id,
+        user: clone(session.user ?? null),
+        seq: session.seq,
+        buffer: clone(session.buffer),
+        subscriptions: [...session.subscriptions.values()].map((sub) => ({
+          id: sub.id,
+          query: sub.query,
+          args: clone(sub.args ?? {}),
+          lastSent: clone(sub.lastSent),
+          hasSent: sub.hasSent,
+        })),
+        ownerNode: this.nodeId,
+        updatedAt: Date.now(),
+      };
+    } catch (e) {
+      // e.g. a non-JSON-serialisable auth user: session stays local.
+      this.storeError(e, "session.serialize");
+      return;
+    }
+    const write = store
+      .set(record, this.sessionTtlMs)
+      .catch((e) => this.storeError(e, "session.set"));
+    this.pendingPersists.add(write);
+    void write.finally(() => this.pendingPersists.delete(write));
   }
 
   private async handleFrame(session: Session, frame: ClientFrame): Promise<void> {
     switch (frame.type) {
       case "ping": {
+        this.schedulePersist(session);
         this.sendRaw(session, { type: "pong", t: frame.t });
         return;
       }
@@ -577,6 +846,7 @@ export class RestlessServer {
       }
       case "unsubscribe": {
         session.subscriptions.delete(frame.id);
+        this.schedulePersist(session);
         return;
       }
       case "action": {
@@ -644,6 +914,9 @@ export class RestlessServer {
     if (!idempotencyKey) return run();
 
     const scope = this.idempotencyScope(ctx, name, idempotencyKey);
+    if (this.stores.idempotency) {
+      return this.executeActionShared(scope, run);
+    }
     const existing = this.idempotency.get(scope);
     if (existing) {
       // Duplicate (settled or still in flight): original result,
@@ -668,11 +941,57 @@ export class RestlessServer {
     }
   }
 
+  /**
+   * Cross-node idempotency: atomically claim the scope in the
+   * shared store, run once, record the result. Duplicates on any
+   * node wait for / return the original result; a failed handler
+   * releases the claim so a retry may succeed (same semantics as
+   * the built-in cache). Claim/read store failures propagate —
+   * failing closed beats running a mutation twice.
+   */
+  private async executeActionShared(
+    scope: string,
+    run: () => Promise<unknown>,
+  ): Promise<unknown> {
+    const store = this.stores.idempotency as NonNullable<RestlessStores["idempotency"]>;
+    const owner = `${this.nodeId}:${randomUUID()}`;
+    // A live owner may legitimately run for the whole pending TTL;
+    // allow that plus a full TTL of grace for its claim to expire
+    // (crashed owner) before giving up.
+    const deadline = Date.now() + this.idempotencyPendingTtlMs * 2 + this.idempotencyPollMs;
+    for (;;) {
+      if (await store.tryClaim(scope, owner, this.idempotencyPendingTtlMs)) {
+        let result: unknown;
+        try {
+          result = await run();
+        } catch (e) {
+          await store.release(scope, owner).catch((err) => this.storeError(err, "idempotency.release"));
+          throw e;
+        }
+        await store
+          .complete(scope, clone(result), this.idempotencyTtlMs)
+          .catch((err) => this.storeError(err, "idempotency.complete"));
+        return clone(result);
+      }
+      const record = await store.get(scope);
+      if (record?.state === "done") return clone(record.result);
+      if (record === null) continue; // released or expired: retry the claim
+      if (Date.now() >= deadline) {
+        throw new RestlessError(
+          "conflict",
+          "an action with this idempotency key is still in progress on another node",
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, this.idempotencyPollMs));
+    }
+  }
+
   /* ---------------- sending helpers ---------------- */
 
   private bufferFrame(session: Session, frame: ServerFrame): void {
     session.buffer.push(frame);
     while (session.buffer.length > this.resumeBufferSize) session.buffer.shift();
+    this.schedulePersist(session);
   }
 
   private sendRaw(session: Session, frame: ServerFrame): void {
@@ -703,7 +1022,21 @@ export class RestlessServer {
   private scheduleExpiry(session: Session): void {
     if (session.expiryTimer) clearTimeout(session.expiryTimer);
     session.expiryTimer = setTimeout(() => {
-      if (!session.socket) this.sessions.delete(session.id);
+      if (session.socket) return;
+      this.sessions.delete(session.id);
+      const store = this.stores.session;
+      if (!store) return;
+      // Only delete the shared record if this node still owns it —
+      // another node may have resumed the session in the meantime.
+      void store
+        .get(session.id)
+        .then((stored) => {
+          if (stored && (stored.ownerNode === undefined || stored.ownerNode === this.nodeId)) {
+            return store.delete(session.id);
+          }
+          return undefined;
+        })
+        .catch((e) => this.storeError(e, "session.delete"));
     }, this.sessionTtlMs);
     session.expiryTimer.unref?.();
   }

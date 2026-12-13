@@ -45,7 +45,18 @@ Built in:
   diffs), `hasLive/hasAction/liveNames/actionNames`. Authorize is
   still enforced. Handler ctx is `{ user, sessionId }`.
 
-Limits, honestly: single-process, in-memory sessions/idempotency
-(no cross-instance fan-out); every action recomputes every
-subscription (fine for small state, not a query planner); live
-handlers that throw keep their last state until the next publish.
+Multi-node (opt-in): pass shared `stores` — session, idempotency
+and pubsub interfaces in `@restless/server/stores`, in-memory
+implementations via `createMemoryStores()`, Redis via
+`createRedisStores()` in `@restless/server/redis` (ioredis is an
+optional peer, dynamically imported). Publish fan-out, cross-node
+action dedupe and cross-node session resume then work behind a
+load balancer; see `docs/multi-node.md`. Without stores, behaviour
+is the single-process original, unchanged.
+
+Limits, honestly: every action recomputes every subscription
+(fine for small state, not a query planner); live handlers that
+throw keep their last state until the next publish; app state is
+not replicated between nodes (handlers must share a database);
+the Redis adapter is unit-tested against a mocked client —
+UNVERIFIED against a live Redis.
