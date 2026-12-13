@@ -195,8 +195,10 @@ off) lands within ~1% of the pre-fix medians.
 Wire bytes down per reader for that first board: piggyback ~1.9 KB
 (zlib-negotiated snapshot in the welcome frame), bootstrap ~3.3 KB
 (HTTP snapshot + socket racing), edge boot ~13.3 KB (uncompressed
-origin snapshot — the edge handler does not gzip; a CDN would
-compress and cache), polling ~12.3 KB.
+origin snapshot at measurement time; the edge handler has since gained
+br/gzip negotiation — a 100-task snapshot is now 964 B brotli and a
+cached revalidate is 304 / 0 B, see
+[bench/cdn-results.json](bench/cdn-results.json)), polling ~12.3 KB.
 
 - **Bulk:** 10 full-board rewrites went from 10,874 B/mutation/reader
   (worse than polling's 1,299 B) to **990 B** (polling re-measured
@@ -272,6 +274,19 @@ right: public cacheable reads → `@geltraxgt/restless-edge`, partners/scripts �
 - Presence/awareness primitives on top of live queries.
 - More bridge importers and a hosted frame-log inspector.
 - Coordinated multi-node edge publishing (shared publisher seq).
+
+## Status, real app, releasing
+
+- Goal chart and honest status per pillar: [docs/MANDALA.md](docs/MANDALA.md).
+- Real app built on Restless:
+  [PulseBoard](https://github.com/GeltraxGT/pulseboard) — live team
+  board with persistence, CDN public snapshot (1,431 B brotli,
+  304 / 0 B revalidate), cold-start bootstrap and E2E notes.
+- Packages (`@geltraxgt/restless-*`) are **publish-ready but not on npm
+  yet**: tag-triggered release workflow + pack check are in place, and
+  the first publish is the owner's step — see [RELEASING.md](RELEASING.md)
+  and issue #29. Until then, consumers vendor the built packages
+  (PulseBoard: `npm run refresh-vendor`).
 
 ## Credits
 
