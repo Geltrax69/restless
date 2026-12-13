@@ -127,7 +127,7 @@ where Restless loses.
 |---|---|---|
 | ✅ Five-minute quickstart + live demo | ✅ Migrate-from-REST guide | ✅ MIT, fully open source, self-hostable |
 | ✅ CLI: init / dev / doctor / inspect / replay | **ADOPTION** | ✅ Use it in a real app of ours: [PulseBoard](https://github.com/GeltraxGT/pulseboard) — live board, persistence, CDN public snapshot, E2E notes |
-| 🔧 npm publish-ready: `@geltraxgt/restless-*`, tag release workflow, pack check, [RELEASING.md](../RELEASING.md) — first publish is the owner's step ([#29](https://github.com/GeltraxGT/restless/issues/29): npm org + `NPM_TOKEN` + tag), not done yet | 🗺 Examples: chat, dashboard, collab (PulseBoard covers the board case) | ✅ Language independence step 1: SPEC audited to actual wire ([#34](https://github.com/GeltraxGT/restless/issues/34)), 20 raw-WebSocket conformance vectors ([#35](https://github.com/GeltraxGT/restless/issues/35)), [language docs](languages/README.md) Node/TS·Go·Rust·Java·Python·C/C++; next: Go client proof |
+| 🔧 npm publish-ready: `@geltraxgt/restless-*`, tag release workflow, pack check, [RELEASING.md](../RELEASING.md) — first publish is the owner's step ([#29](https://github.com/GeltraxGT/restless/issues/29): npm org + `NPM_TOKEN` + tag), not done yet | 🗺 Examples: chat, dashboard, collab (PulseBoard covers the board case) | ✅ Language independence step 1: SPEC audited to actual wire ([#34](https://github.com/GeltraxGT/restless/issues/34)), 20 raw-WebSocket conformance vectors ([#35](https://github.com/GeltraxGT/restless/issues/35)), [language docs](languages/README.md) Node/TS·Go·Rust·Java·Python·C/C++; step 2 done: [restless-go](https://github.com/GeltraxGT/restless-go) SDK from SPEC alone, E2E vs reference server in CI |
 
 Why it matters: Torvalds built Git because Linux needed it. Restless
 earns its supporting tools the same way — by being used, then fixing
@@ -159,7 +159,7 @@ first npm publish lets it switch to registry dependencies.
   `v0.1.0` tag). Until then consumers vendor the build, as PulseBoard
   does. Adoption stays 🔧 until the packages are actually on npm.
 - **Roadmap:** binary frames, presence, blob GC/auth + S3, more
-  examples, Go client proof against conformance vectors, coordinated multi-node
+  examples, Rust/Python client proofs, coordinated multi-node
   edge publishing, per-subscription recompute scheduling.
 - **Remaining losses, stated:** piggyback alone loses slow-4G cold
   start to one polling GET (bootstrap wins, at more wire bytes);

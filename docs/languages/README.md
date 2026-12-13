@@ -11,7 +11,7 @@ with an honest line between **what exists today** and **what is roadmap**.
 |---|---|---|
 | [Node / TypeScript](node-typescript.md) | Real packages `@geltraxgt/restless-{protocol,client,server,edge,blob,bridge,cli}` in this repo. **Not on npm yet** — publish-ready, first publish is the owner's step ([RELEASING.md](../../RELEASING.md), issue #29). Vendor or git-depend until then. | npm install once published |
 | [Python](python.md) | Raw frames, standard library only (snippet in the doc is complete and runnable). | `restless-client` on PyPI — proposed name, **not published** |
-| [Go](go.md) | Raw frames over `github.com/gorilla/websocket` (stdlib has no WebSocket client). | `github.com/GeltraxGT/restless-go` — proposed module path, **does not exist yet** |
+| [Go](go.md) | SDK: [GeltraxGT/restless-go](https://github.com/GeltraxGT/restless-go) (coder/websocket), E2E-proven vs reference server; raw frames also documented. | `go get github.com/GeltraxGT/restless-go` |
 | [Rust](rust.md) | Raw frames over `tokio-tungstenite` + `serde_json`. | `restless-client` crate on crates.io — proposed name, **not published** |
 | [Java](java.md) | Raw frames over `java.net.http.WebSocket` (JDK 11+ stdlib) + Jackson for JSON. | `dev.geltraxgt:restless-client` on Maven Central — proposed coordinates, **not published** |
 | [C / C++](c-cpp.md) | Raw frames over IXWebSocket + nlohmann/json (or libwebsockets in C). | CMake/vcpkg `restless` package — **not published** |

@@ -2,34 +2,60 @@
 
 ## How to add it today
 
-There is **no Go SDK yet**. The roadmap module path is
-`github.com/GeltraxGT/restless-go` — proposed, **does not exist yet**;
-`go get` on it will fail today:
+There **is** a Go SDK now: [GeltraxGT/restless-go](https://github.com/GeltraxGT/restless-go),
+implemented from `SPEC.md` + this page alone (the stranger test — not
+ported from the TypeScript client) and proven end-to-end against the
+reference Node demo server in its CI (subscribe, live diffs from
+another client, action roundtrip, disconnect resume, offline flush
+exactly-once).
 
 ```bash
-# ROADMAP — module does not exist yet, will not resolve:
 go get github.com/GeltraxGT/restless-go
 ```
 
-What works today is raw frames. The Go standard library has no WebSocket
-client, so you need one external dependency — gorilla/websocket is the
-usual choice (coder/websocket, formerly nhooyr.io/websocket, is the
-maintained alternative; the frame code below is the same either way,
-only dial/read/write calls differ):
-
-```bash
-go mod init example.com/myapp
-go get github.com/gorilla/websocket
-```
-
-JSON is `encoding/json` from the standard library. Nothing else.
+One dependency, [coder/websocket](https://github.com/coder/websocket)
+(the standard library has no WebSocket client); JSON is
+`encoding/json`. Executed example (demo server: `npm run demo`,
+token `demo`; full runnable version:
+`go run github.com/GeltraxGT/restless-go/cmd/restless-demo@latest`):
 
 ```go
-// Planned SDK syntax (roadmap, does not exist yet — will not compile):
-//   client := restless.NewClient("wss://example.com/restless", restless.WithToken(token))
-//   client.Live("tasks", nil, func(board Board) { render(board) })
-//   ack, err := client.Call(ctx, "create", map[string]any{"title": "Ship it"})
+client := restless.NewClient("ws://127.0.0.1:4731/restless",
+	restless.WithToken("demo"))
+defer client.Close()
+
+// Register before Connect: subscriptions piggyback in hello.
+sub, err := client.Live("tasks", nil, func(board any) {
+	fmt.Println("board:", board)
+})
+if err := client.Connect(ctx); err != nil {
+	log.Fatal(err)
+}
+_ = sub // or range over sub.Updates(); sub.Value() reads the replica
+
+ack, err := client.Call(ctx, "create", map[string]any{"title": "Ship it"})
+// Call queues in the offline outbox first (idempotency key stable
+// across reconnects); ctx cancels the wait, not the queued action.
 ```
+
+API: `Live` (callback + `Updates()` channel + `Value()`), `Call`,
+`Ping`, `Disconnect`/`Connect` (resume; `Resumed()`), `Close`,
+`*restless.Error` with protocol `Code`, exported pure `ApplyPatch`.
+Auto-reconnect with backoff by default; pre-welcome
+`unauthorized`/`version` is fatal. It offers `piggyback` capability
+only (no batch/compressed negotiation; both still decoded if sent).
+Limits: no optimistic overlay / HTTP bootstrap / edge boot yet,
+outbox in-memory only.
+
+Stranger-test result: **no blocking spec gaps** — the client passed
+E2E against the reference server on first run. Minor clarifications
+worth knowing: subscription errors from a piggybacked hello arrive in
+`welcome.subscriptionErrors` (surface them, they don't fail hello);
+generate a unique `ping.t` per ping and match the pong by exact
+equality; `args: null` is accepted and becomes `{}` server-side.
+
+Raw frames remain a supported path — the complete minimal client
+below is what the SDK wraps.
 
 ## The whole client (raw frames)
 
@@ -363,9 +389,11 @@ Then script the task-board flow (`main()` above) against a running
 server and assert on the replica, on `resumed == true` after a drop,
 and on idempotency: send the same action frame twice with one
 `idempotencyKey`; the board gains one task and both acks carry the same
-result. When the conformance vectors land (PR #35, not on `main` yet),
-feed their patch cases to `applyPatch` and their frame cases to your
-decoder — that is the cross-language contract.
+result. The conformance vectors (`conformance/`, 20 raw-WebSocket
+server-wire scripts) are the cross-language contract; they test a
+server, so a client reuses their patch/frame shapes in unit tests
+and proves itself E2E against the reference server, as restless-go
+does in CI.
 
 ## Pitfalls
 
