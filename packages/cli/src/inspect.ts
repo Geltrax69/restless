@@ -5,19 +5,80 @@ export interface Frame {
   [key: string]: unknown;
 }
 
+/**
+ * Parse a JSONL frame log. Lines may be bare frames or frame-log
+ * wrappers `{ts, dir, sessionId?, frame}` (what `restless tail --log`
+ * and the server debug `/frames` export write); wrappers are unwrapped.
+ */
 export function parseLog(text: string): { frames: (Frame | null)[]; badLines: number[] } {
   const frames: (Frame | null)[] = [];
   const badLines: number[] = [];
   text.split('\n').forEach((line, i) => {
     if (!line.trim()) return;
     try {
-      frames.push(JSON.parse(line) as Frame);
+      const parsed = JSON.parse(line) as Frame;
+      const inner = (parsed as { frame?: unknown }).frame;
+      frames.push(
+        inner && typeof inner === 'object' && !Array.isArray(inner)
+          ? (inner as Frame)
+          : parsed,
+      );
     } catch {
       frames.push(null);
       badLines.push(i + 1);
     }
   });
   return { frames, badLines };
+}
+
+/** `tasks[0].done`, `count`, `$` for the root. */
+export function formatPath(path: unknown): string {
+  if (!Array.isArray(path) || path.length === 0) return '$';
+  let out = '';
+  for (const seg of path) {
+    if (typeof seg === 'number') out += `[${seg}]`;
+    else out += out ? `.${String(seg)}` : String(seg);
+  }
+  return out;
+}
+
+interface PatchOpLike {
+  op?: string;
+  path?: unknown;
+  value?: unknown;
+  index?: number;
+  deleteCount?: number;
+  items?: unknown[];
+}
+
+/**
+ * Pretty-print a Restless patch, one op per line:
+ *   ~ tasks[0].done = true        (set)
+ *   - tasks[1]                    (delete)
+ *   + tasks[2..] += [{...}]       (splice insert; `-N` when replacing)
+ */
+export function formatPatch(patch: unknown): string[] {
+  if (!Array.isArray(patch)) return [`? patch=${brief(patch)}`];
+  if (patch.length === 0) return ['(no changes)'];
+  return (patch as PatchOpLike[]).map((op) => {
+    const path = formatPath(op.path);
+    switch (op.op) {
+      case 'set':
+        return `~ ${path} = ${brief(op.value, 160)}`;
+      case 'delete':
+        return `- ${path}`;
+      case 'splice': {
+        const items = Array.isArray(op.items) ? op.items : [];
+        const removed = op.deleteCount ?? 0;
+        const at = `${path}[${op.index ?? 0}]`;
+        if (removed > 0 && items.length === 0) return `- ${at} (-${removed} item${removed === 1 ? '' : 's'})`;
+        if (removed > 0) return `~ ${at} (-${removed} +${items.length}) = ${brief(items, 160)}`;
+        return `+ ${at} += ${brief(items, 160)}`;
+      }
+      default:
+        return `? ${brief(op, 160)}`;
+    }
+  });
 }
 
 function brief(value: unknown, max = 100): string {
@@ -63,6 +124,9 @@ export function cmdInspect(file: string | undefined): number {
       return;
     }
     console.log(formatFrame(frame, i));
+    if (frame.type === 'diff' && frame.patch !== undefined) {
+      for (const line of formatPatch(frame.patch)) console.log(`    ${line}`);
+    }
     const type = String(frame.type ?? 'unknown');
     counts.set(type, (counts.get(type) ?? 0) + 1);
   });

@@ -28,8 +28,8 @@
  *   retained so the client can resume.
  */
 
-import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
-import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   PROTOCOL_VERSION,
@@ -63,6 +63,41 @@ export type AuthorizeFn = (
 
 export interface HandlerOptions {
   authorize?: AuthorizeFn;
+  /** Human description, surfaced by registry() / bridge OpenAPI generation. */
+  description?: string;
+  /** JSON Schema for args (opaque here; used by bridge OpenAPI generation). */
+  inputSchema?: Record<string, unknown>;
+  /** JSON Schema for the result/data (opaque here; bridge OpenAPI). */
+  outputSchema?: Record<string, unknown>;
+}
+
+/** One registered live query / action, as exposed by `server.registry()`. */
+export interface RegistryEntryInfo {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+}
+
+export interface DebugOptions {
+  /** Mount path. Default "/__restless/debug". */
+  path?: string;
+  /**
+   * When set, every debug request must send it as
+   * `x-restless-debug-token: <token>` (or `Authorization: Bearer <token>`).
+   * Strongly recommended even in dev if the port is reachable by others.
+   */
+  token?: string;
+  /** `ctx.user` for debug query/action calls. Default null. */
+  user?: unknown;
+}
+
+/** One recorded frame. `hello.token` is redacted before recording. */
+export interface FrameLogEntry {
+  ts: number;
+  dir: "in" | "out";
+  sessionId?: string;
+  frame: Record<string, unknown>;
 }
 
 export type LiveFn = (args: never, ctx: HandlerContext) => unknown;
@@ -85,6 +120,21 @@ export interface RestlessServerOptions {
   coalesceMaxMs?: number;
   /** Default upgrade path for attach()/listen(). Default "/restless". */
   path?: string;
+  /**
+   * DEV-ONLY HTTP debug endpoint (off by default — never enable in
+   * production: it runs queries/actions over plain HTTP and exports the
+   * frame log). `true` mounts it at `/__restless/debug` in listen();
+   * with attach(), mount `server.debugHandler()` on your http server.
+   * Enabling it logs a loud warning and turns on frame recording.
+   */
+  debug?: boolean | DebugOptions;
+  /**
+   * Record frames (bounded ring, hello tokens redacted) for
+   * frameLog()/exportFrameLog() without the debug endpoint.
+   * `true` = 1000 entries, or pass a capacity. Default off unless
+   * `debug` is enabled.
+   */
+  frameLog?: boolean | number;
 }
 
 interface Subscription {
@@ -119,6 +169,9 @@ interface Session {
 interface Handler {
   fn: (args: unknown, ctx: HandlerContext) => unknown;
   authorize?: AuthorizeFn;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
 }
 
 interface IdempotencyEntry {
@@ -147,6 +200,10 @@ export class RestlessServer {
   private readonly hardBackpressureBytes: number;
   private readonly coalesceMaxMs: number;
   private readonly defaultPath: string;
+  private readonly debugOpts: DebugOptions | null;
+  private readonly frameLogCapacity: number;
+  private frameLogEntries: FrameLogEntry[] = [];
+  private readonly startedAt = Date.now();
 
   constructor(options: RestlessServerOptions = {}) {
     this.authFn = options.auth;
@@ -157,19 +214,37 @@ export class RestlessServer {
     this.hardBackpressureBytes = options.hardBackpressureBytes ?? 16 * 1024 * 1024;
     this.coalesceMaxMs = options.coalesceMaxMs ?? 1000;
     this.defaultPath = options.path ?? DEFAULT_PATH;
+    this.debugOpts = options.debug
+      ? (options.debug === true ? {} : options.debug)
+      : null;
+    this.frameLogCapacity =
+      typeof options.frameLog === "number" ? Math.max(0, options.frameLog)
+      : options.frameLog === true || this.debugOpts ? 1000
+      : 0;
+    if (this.debugOpts) {
+      const path = this.debugOpts.path ?? "/__restless/debug";
+      // Loud on purpose: this endpoint bypasses the WS auth handshake
+      // shape (authorize still runs, with ctx.user = debug user/null).
+      console.warn(
+        `\n⚠⚠⚠ RESTLESS DEBUG ENDPOINT ENABLED at ${path} ⚠⚠⚠\n` +
+        "⚠ DEV ONLY: queries/actions run over plain HTTP and the frame log\n" +
+        "⚠ is exportable. NEVER enable this in production" +
+        (this.debugOpts.token ? " (token required).\n" : " — and no debug token is set!\n"),
+      );
+    }
   }
 
   /* ---------------- registration ---------------- */
 
   live<A = never>(name: string, fn: (args: A, ctx: HandlerContext) => unknown, opts: HandlerOptions = {}): this {
     if (this.liveHandlers.has(name)) throw new Error(`live query "${name}" already registered`);
-    this.liveHandlers.set(name, { fn: fn as Handler["fn"], authorize: opts.authorize });
+    this.liveHandlers.set(name, { fn: fn as Handler["fn"], authorize: opts.authorize, description: opts.description, inputSchema: opts.inputSchema, outputSchema: opts.outputSchema });
     return this;
   }
 
   action<A = never>(name: string, fn: (args: A, ctx: HandlerContext) => unknown, opts: HandlerOptions = {}): this {
     if (this.actionHandlers.has(name)) throw new Error(`action "${name}" already registered`);
-    this.actionHandlers.set(name, { fn: fn as Handler["fn"], authorize: opts.authorize });
+    this.actionHandlers.set(name, { fn: fn as Handler["fn"], authorize: opts.authorize, description: opts.description, inputSchema: opts.inputSchema, outputSchema: opts.outputSchema });
     return this;
   }
 
@@ -184,6 +259,141 @@ export class RestlessServer {
   }
   actionNames(): string[] {
     return [...this.actionHandlers.keys()];
+  }
+
+  /** Live/action registry with optional schemas — feeds bridge OpenAPI generation. */
+  registry(): { live: RegistryEntryInfo[]; actions: RegistryEntryInfo[] } {
+    const info = (handlers: Map<string, Handler>): RegistryEntryInfo[] =>
+      [...handlers.entries()].map(([name, h]) => ({
+        name,
+        ...(h.description !== undefined ? { description: h.description } : {}),
+        ...(h.inputSchema !== undefined ? { inputSchema: h.inputSchema } : {}),
+        ...(h.outputSchema !== undefined ? { outputSchema: h.outputSchema } : {}),
+      }));
+    return { live: info(this.liveHandlers), actions: info(this.actionHandlers) };
+  }
+
+  /* ---------------- frame log (dev) ---------------- */
+
+  /** Recorded frames, oldest first. Empty unless debug/frameLog enabled. */
+  frameLog(): FrameLogEntry[] {
+    return clone(this.frameLogEntries);
+  }
+
+  /** Frame log as JSONL (one `{ts,dir,sessionId?,frame}` per line) — replayable by `restless replay`. */
+  exportFrameLog(): string {
+    return this.frameLogEntries.map((e) => JSON.stringify(e)).join("\n") +
+      (this.frameLogEntries.length ? "\n" : "");
+  }
+
+  clearFrameLog(): void {
+    this.frameLogEntries = [];
+  }
+
+  private recordFrame(dir: "in" | "out", frame: unknown, sessionId?: string): void {
+    if (this.frameLogCapacity <= 0) return;
+    const copy = clone(frame) as Record<string, unknown>;
+    if (copy && typeof copy === "object" && "token" in copy) copy.token = "[redacted]";
+    this.frameLogEntries.push({ ts: Date.now(), dir, ...(sessionId ? { sessionId } : {}), frame: copy });
+    while (this.frameLogEntries.length > this.frameLogCapacity) this.frameLogEntries.shift();
+  }
+
+  /* ---------------- debug HTTP endpoint (dev only) ---------------- */
+
+  /**
+   * HTTP handler for the debug endpoint, for use with attach():
+   * `if (await server.debugHandler()(req, res)) return;` — returns true
+   * when the request was a debug route. Always false (404s nothing)
+   * when debug is not enabled. listen() mounts it automatically.
+   */
+  debugHandler(): (req: IncomingMessage, res: ServerResponse) => Promise<boolean> {
+    return async (req, res) => {
+      if (!this.debugOpts) return false;
+      const base = (this.debugOpts.path ?? "/__restless/debug").replace(/\/$/, "");
+      let url: URL;
+      try { url = new URL(req.url ?? "/", "http://localhost"); } catch { return false; }
+      if (url.pathname !== base && !url.pathname.startsWith(base + "/")) return false;
+      await this.handleDebug(req, res, url, base);
+      return true;
+    };
+  }
+
+  private async handleDebug(req: IncomingMessage, res: ServerResponse, url: URL, base: string): Promise<void> {
+    const send = (status: number, body: unknown, type = "application/json") => {
+      res.writeHead(status, { "content-type": type, "cache-control": "no-store" });
+      res.end(type === "application/json" ? JSON.stringify(body) : String(body));
+    };
+    const fail = (status: number, code: string, message: string) =>
+      send(status, { error: { code, message, status } });
+    try {
+      const token = this.debugOpts?.token;
+      if (token) {
+        const presented = req.headers["x-restless-debug-token"] ??
+          (typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
+            ? req.headers.authorization.slice(7) : undefined);
+        const ok = typeof presented === "string" &&
+          Buffer.from(presented).length === Buffer.from(token).length &&
+          timingSafeEqual(Buffer.from(presented), Buffer.from(token));
+        if (!ok) return fail(401, "unauthorized", "missing or invalid debug token");
+      }
+      const rest = url.pathname.slice(base.length).split("/").filter(Boolean).map(decodeURIComponent);
+      const method = req.method ?? "GET";
+      const ctx: HandlerContext = { user: this.debugOpts?.user ?? null, sessionId: "debug" };
+
+      if (rest.length === 0 && method === "GET") {
+        const reg = this.registry();
+        return send(200, {
+          ok: true, debug: true, protocol: PROTOCOL_VERSION,
+          uptimeMs: Date.now() - this.startedAt,
+          sessions: this.sessions.size,
+          live: reg.live, actions: reg.actions,
+          frameLogEntries: this.frameLogEntries.length,
+          routes: [
+            `GET ${base}`, `GET ${base}/queries/:name?args=<json>`,
+            `POST ${base}/actions/:name`, `GET ${base}/frames`,
+          ],
+        });
+      }
+      if (rest.length === 1 && rest[0] === "frames" && method === "GET") {
+        return send(200, this.exportFrameLog(), "application/x-ndjson");
+      }
+      if (rest.length === 2 && rest[0] === "queries") {
+        if (method !== "GET") return fail(405, "method_not_allowed", "queries require GET");
+        let args: unknown = {};
+        const raw = url.searchParams.get("args");
+        if (raw !== null) {
+          try { args = JSON.parse(raw); } catch { return fail(400, "bad_request", "?args= must be valid JSON"); }
+        }
+        return send(200, { data: await this.query(rest[1], args, ctx) });
+      }
+      if (rest.length === 2 && rest[0] === "actions") {
+        if (method !== "POST") return fail(405, "method_not_allowed", "actions require POST");
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const chunk of req) {
+          total += (chunk as Buffer).length;
+          if (total > 1024 * 1024) return fail(413, "payload_too_large", "body exceeds 1 MiB");
+          chunks.push(chunk as Buffer);
+        }
+        let body: unknown = {};
+        const text = Buffer.concat(chunks).toString("utf8");
+        if (text) {
+          try { body = JSON.parse(text); } catch { return fail(400, "bad_request", "body is not valid JSON"); }
+        }
+        // Accept {args, idempotencyKey} or bare args.
+        const wrapped = body && typeof body === "object" && "args" in (body as object);
+        const args = wrapped ? (body as { args: unknown }).args : body;
+        const idem = wrapped ? (body as { idempotencyKey?: string }).idempotencyKey : undefined;
+        return send(200, { data: await this.act(rest[1], args ?? {}, ctx, idem) });
+      }
+      return fail(404, "not_found", `no such debug route: ${method} ${url.pathname}`);
+    } catch (e) {
+      if (e instanceof RestlessError) {
+        const status = { unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400, conflict: 409, version: 400, internal: 500 }[e.code] ?? 500;
+        return fail(status, e.code, e.message);
+      }
+      return fail(500, "internal", e instanceof Error ? e.message : "internal error");
+    }
   }
 
   /* ---------------- programmatic access (bridge etc.) ---------------- */
@@ -359,7 +569,9 @@ export class RestlessServer {
 
   /** Start a standalone http+WS server. Port 0 picks a free port. */
   async listen(port: number, host?: string): Promise<{ port: number; close: () => Promise<void> }> {
-    const httpServer = createServer((_req, res) => {
+    const debug = this.debugHandler();
+    const httpServer = createServer(async (req, res) => {
+      if (await debug(req, res)) return; // dev-only; no-op when disabled
       res.writeHead(404, { "content-type": "text/plain" });
       res.end("restless: websocket endpoint is " + this.defaultPath + "\n");
     });
@@ -410,6 +622,7 @@ export class RestlessServer {
         let frame: ClientFrame;
         try {
           frame = parseClientFrame(JSON.parse(raw.toString()));
+          this.recordFrame("in", frame, session?.id);
         } catch (e) {
           this.sendSocketError(socket, undefined, e);
           return;
@@ -525,11 +738,13 @@ export class RestlessServer {
       seq: session.seq,
       resumed,
     };
+    this.recordFrame("out", welcome, session.id);
     socket.send(JSON.stringify(welcome));
 
     if (resumed && typeof frame.lastSeq === "number") {
       for (const buffered of session.buffer) {
         if ((buffered as { seq: number }).seq > (frame.lastSeq as number)) {
+          this.recordFrame("out", buffered, session.id);
           socket.send(JSON.stringify(buffered));
         }
       }
@@ -676,6 +891,7 @@ export class RestlessServer {
   }
 
   private sendRaw(session: Session, frame: ServerFrame): void {
+    this.recordFrame("out", frame, session.id);
     const socket = session.socket;
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify(frame));
@@ -697,6 +913,7 @@ export class RestlessServer {
       e instanceof RestlessError
         ? { type: "error", ...(id !== undefined ? { id } : {}), code: e.code, message: e.message }
         : { type: "error", ...(id !== undefined ? { id } : {}), code: "internal", message: e instanceof Error ? e.message : "internal error" };
+    this.recordFrame("out", frame);
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
   }
 
