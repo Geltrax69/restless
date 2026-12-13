@@ -25,6 +25,19 @@ call resolves.
 
 Built in:
 
+- **Cold start** — hello may piggyback subscriptions + a resume
+  token; snapshots ride the first `welcome` frame. Optional HTTP
+  bootstrap at `POST /restless/bootstrap` (served by `listen()`;
+  with `attach()` route `server.handleBootstrap(req, res)` first)
+  returns rev-stamped snapshots a client can render while the
+  socket connects. Options: `bootstrapPath`, `bootstrapCorsOrigin`,
+  `maxBootstrapBodyBytes`, `maxSubscriptionsPerHello`.
+- **Bulk** — negotiated sessions coalesce diffs over
+  `batchWindowMs` (default 4) into one `batch` frame, zlib-compress
+  payloads at/above `compressionThresholdBytes` (default 1024), and
+  replace near-document diffs (`bulkSnapshotRatio` default 0.85)
+  with snapshots. Old clients get the original frame shapes.
+
 - **Resume** — sessions survive disconnects (default 10 min). A hello
   with `sessionId`+`lastSeq` replays missed frames from a bounded
   ring buffer (default 1000, `resumeBufferSize`); if it no longer

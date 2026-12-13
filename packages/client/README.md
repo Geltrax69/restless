@@ -27,8 +27,20 @@ await client.doIt("toggleTask", { id: task.id }); // alias for call()
   reconnect with the same idempotency keys, so resends are deduped
   server-side. Pending promises resolve on ack. A new client
   instance with the same storage restores and flushes the queue.
+- **Cold start** — `live()` before `connect()` piggybacks auth +
+  subscriptions + resume token on hello; snapshots ride the first
+  `welcome` frame (one round trip). Old servers fall back to
+  subscribe frames automatically. Opt-in `bootstrap: true` also
+  races an HTTP snapshot bootstrap against the socket and renders
+  whichever lands first, reconciled by server `rev` so stale state
+  never wins. `client.capabilities` shows what was negotiated.
+- **Bulk** — negotiates batch frames (applied together, one emit
+  per subscription), zlib-compressed frames, and bulk-diff-to-
+  snapshot substitution. Opt out with `batch: false`,
+  `compression: false`, `bulkSnapshot: false`, `piggyback: false`;
+  tune with `batchWindowMs`.
 - **Reconnect/resume** — exponential backoff (`reconnect` option),
-  resume via `sessionId`+`lastSeq`; if the server can't resume,
+  resume via `sessionId`/`resumeToken`+`lastSeq`; if the server can't resume,
   subscriptions re-create and fresh snapshots replace replicas.
   Auth/version errors are fatal (no retry loop). `disconnect()`
   drops the socket but keeps state + auto-reconnect; `close()` is
