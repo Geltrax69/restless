@@ -37,6 +37,15 @@
  *   (when an inflater is available), and bulk-diff-to-snapshot
  *   substitution. All can be turned off per option; old servers
  *   simply ignore the negotiation.
+ * - Edge snapshot boot (fix 4): with `edgeBoot`, a live() replica is
+ *   seeded from the public edge snapshot (CDN-cacheable HTTP) and
+ *   emitted immediately, then subscribing sends `bootSeq` so the
+ *   server answers with a diff catchup instead of a full snapshot.
+ *   The snapshot URL comes from `edgeBoot.snapshotUrl` (exact URL,
+ *   `{query}`/`{args}` template, or function) or, when omitted, from
+ *   the welcome frame's advertised `edgeSnapshotUrl` template. Any
+ *   boot failure (network, 404, query/args mismatch, hash mismatch)
+ *   silently falls back to the normal snapshot subscribe.
  * - Optimistic updates: call(name, args, { optimistic: { query, args?,
  *   apply } }) applies `apply(draft)` to that live replica immediately.
  *   The authoritative server state is tracked separately underneath;
@@ -101,6 +110,26 @@ export interface BootstrapOptions {
   timeoutMs?: number;
 }
 
+export interface EdgeBootOptions {
+  /**
+   * Where to fetch the boot snapshot for a query: an exact URL
+   * (e.g. a pinned `/edge/<hash>` chunk or a latest-pointer URL), a
+   * template containing `{query}` and/or `{args}` (substituted
+   * URI-encoded; args as JSON), or a function of (query, args).
+   * Omit to use the template the server advertises in
+   * `welcome.edgeSnapshotUrl`.
+   */
+  snapshotUrl?: string | ((query: string, args: unknown) => string);
+  /** Fetch implementation. Default: global fetch. */
+  fetchImpl?: typeof fetch;
+  /** Only boot these queries from the edge. Default: all live() queries. */
+  queries?: string[];
+  /** Give up booting (and subscribe normally) after this long. Default 3000. */
+  timeoutMs?: number;
+  /** Called when a boot attempt fails and we fall back to snapshot. */
+  onBootError?: (error: unknown, query: string, args: unknown) => void;
+}
+
 export interface RestlessClientOptions {
   /** Piggyback subscriptions on hello (default true). */
   piggyback?: boolean;
@@ -123,6 +152,9 @@ export interface RestlessClientOptions {
    * (listen() serves it; attach() needs handleBootstrap()).
    */
   bootstrap?: boolean | BootstrapOptions;
+  /** Boot live replicas from edge snapshots (fix 4). `true` uses the
+   * welcome-advertised snapshot URL template. */
+  edgeBoot?: boolean | EdgeBootOptions;
   token?: string;
   WebSocketImpl?: WebSocketImpl;
   storage?: StorageAdapter;
@@ -177,6 +209,14 @@ interface Subscription {
   /** Bootstrap snapshot held for display until socket state catches up. */
   bootstrapData: unknown;
   bootstrapRev: number;
+  /** Publisher seq of the edge snapshot this replica booted from. */
+  bootSeq?: number;
+  /** Replica is exactly the boot snapshot; next subscribe may send
+   * bootSeq for diff catchup. Cleared once snapshot/diff lands. */
+  bootPendingCatchup: boolean;
+  /** In-flight boot fetch; subscribe waits for it (bounded). */
+  bootPromise: Promise<void> | null;
+  bootStarted: boolean;
 }
 
 interface PendingCall {
@@ -221,6 +261,8 @@ export class RestlessClient {
   private readonly decompressFn?: RestlessClientOptions["decompress"];
   private readonly bulkSnapshot: boolean;
   private readonly bootstrapOpts: BootstrapOptions | null;
+  private readonly edgeBoot: EdgeBootOptions | null;
+  private advertisedEdgeSnapshotUrl: string | null = null;
 
   private socket: WebSocketLike | null = null;
   private welcomed = false;
@@ -271,6 +313,12 @@ export class RestlessClient {
     this.bulkSnapshot = options.bulkSnapshot !== false;
     this.bootstrapOpts =
       options.bootstrap === true ? {} : options.bootstrap ? options.bootstrap : null;
+    this.edgeBoot =
+      options.edgeBoot === undefined || options.edgeBoot === false
+        ? null
+        : options.edgeBoot === true
+          ? {}
+          : options.edgeBoot;
     this.loadOutbox();
   }
 
@@ -286,6 +334,12 @@ export class RestlessClient {
   /** Number of actions waiting in the offline outbox. */
   get outboxSize(): number {
     return this.outbox.length;
+  }
+
+  /** Edge snapshot URL template advertised by the server's welcome
+   * frame (fix 4), or null when none was advertised. */
+  get edgeSnapshotUrl(): string | null {
+    return this.advertisedEdgeSnapshotUrl;
   }
 
   /* ---------------- connection lifecycle ---------------- */
@@ -378,19 +432,28 @@ export class RestlessClient {
         bulkSnapshot: this.bulkSnapshot,
         ...(this.batchWindowMs !== undefined ? { batchWindowMs: this.batchWindowMs } : {}),
       };
+      // Edge-boot subs whose boot is still in flight (or waiting for
+      // the welcome-advertised URL) subscribe after welcome with
+      // bootSeq instead of piggybacking: the seed renders first and
+      // catchup costs diff bytes, not a full snapshot. Already-booted
+      // subs piggyback their bootSeq and catch up inside welcome.
+      const piggybackSubs = this.piggyback
+        ? [...this.subscriptions.values()]
+            .filter((sub) => !this.edgeBootPending(sub))
+            .map((sub) => ({
+              id: sub.id, query: sub.query, args: clone(sub.args),
+              ...(sub.bootPendingCatchup && sub.bootSeq !== undefined
+                ? { bootSeq: sub.bootSeq }
+                : {}),
+            }))
+        : [];
       const hello: ClientFrame = {
         type: "hello",
         protocol: PROTOCOL_VERSION,
         ...(this.token !== undefined ? { token: this.token } : {}),
         ...(this.sessionId ? { sessionId: this.sessionId, lastSeq: this.lastSeq } : {}),
         ...(this.resumeToken ? { resumeToken: this.resumeToken } : {}),
-        ...(this.piggyback && this.subscriptions.size > 0
-          ? {
-              subscriptions: [...this.subscriptions.values()].map((sub) => ({
-                id: sub.id, query: sub.query, args: clone(sub.args),
-              })),
-            }
-          : {}),
+        ...(piggybackSubs.length > 0 ? { subscriptions: piggybackSubs } : {}),
         capabilities,
       };
       socket.send(JSON.stringify(hello));
@@ -612,6 +675,9 @@ export class RestlessClient {
   private handleFrame(frame: ServerFrame, dirty?: Set<Subscription>): void {
     switch (frame.type) {
       case "welcome": {
+        if (frame.edgeSnapshotUrl !== undefined) {
+          this.advertisedEdgeSnapshotUrl = frame.edgeSnapshotUrl;
+        }
         const resumed = frame.resumed && frame.sessionId === this.sessionId;
         this.sessionId = frame.sessionId;
         if (frame.resumeToken) this.resumeToken = frame.resumeToken;
@@ -626,13 +692,19 @@ export class RestlessClient {
         }
         this.welcomed = true;
         this.reconnectAttempt = 0;
-        // Piggyback snapshots/errors ride this first frame.
+        // Piggyback snapshots/diffs/errors ride this first frame.
         for (const snap of frame.snapshots ?? []) {
           this.lastSeq = Math.max(this.lastSeq, snap.seq);
           const sub = this.subscriptions.get(snap.id);
           if (!sub) continue;
           sub.serverKnown = true;
           this.applySnapshot(sub, snap.data, snap.rev, dirty);
+        }
+        for (const diffFrame of frame.diffs ?? []) {
+          const sub = this.subscriptions.get(diffFrame.id);
+          if (!sub) continue;
+          sub.serverKnown = true;
+          this.handleFrame(diffFrame, dirty);
         }
         for (const err of frame.subscriptionErrors ?? []) {
           const sub = err.id ? this.subscriptions.get(err.id) : undefined;
@@ -648,7 +720,7 @@ export class RestlessClient {
         // then flush the outbox (subscribe first so the snapshot
         // predates our queued actions' diffs).
         for (const sub of this.subscriptions.values()) {
-          if (!sub.serverKnown) this.sendSubscribe(sub);
+          if (!sub.serverKnown) this.maybeSubscribe(sub);
         }
         this.flushOutbox();
         this.onStatus?.("connected");
@@ -675,18 +747,30 @@ export class RestlessClient {
         this.lastSeq = Math.max(this.lastSeq, frame.seq);
         const sub = this.subscriptions.get(frame.id);
         if (!sub || !sub.hasServerData) return;
+        const before = sub.serverData;
         try {
           sub.serverData = applyPatch(sub.serverData, frame.patch);
         } catch {
           // Replica diverged (shouldn't happen with seq-ordered
-          // delivery): force a fresh snapshot.
+          // delivery): force a fresh snapshot (no bootSeq this time).
+          sub.bootPendingCatchup = false;
           sub.serverKnown = false;
           if (this.connected) this.sendSubscribe(sub);
           return;
         }
         if (frame.rev !== undefined) sub.appliedRev = Math.max(sub.appliedRev, frame.rev);
         sub.error = null;
-        this.markDisplayDirty(sub, dirty);
+        sub.bootPendingCatchup = false;
+        // Empty/no-op diff (e.g. edge boot snapshot already current):
+        // replica is exact, don't re-emit identical state — unless
+        // the display still shows something else (a bootstrap value
+        // this rev just caught up with), which emitDisplay settles.
+        const displayCurrent =
+          sub.hasData && deepEqual(sub.data, sub.serverData) &&
+          !(sub.bootstrapRev > sub.appliedRev && sub.bootstrapRev > 0);
+        if (!deepEqual(before, sub.serverData) || !displayCurrent) {
+          this.markDisplayDirty(sub, dirty);
+        }
         return;
       }
       case "ack": {
@@ -742,6 +826,7 @@ export class RestlessClient {
   ): void {
     sub.serverData = clone(data);
     sub.hasServerData = true;
+    sub.bootPendingCatchup = false;
     if (rev !== undefined) sub.appliedRev = Math.max(sub.appliedRev, rev);
     sub.error = null;
     this.markDisplayDirty(sub, dirty);
@@ -813,9 +898,13 @@ export class RestlessClient {
       appliedRev: 0,
       bootstrapData: undefined,
       bootstrapRev: 0,
+      bootPendingCatchup: false,
+      bootPromise: null,
+      bootStarted: false,
     };
     this.subscriptions.set(sub.id, sub);
-    if (this.connected) this.sendSubscribe(sub);
+    this.startEdgeBoot(sub);
+    if (this.connected) this.maybeSubscribe(sub);
     return {
       id: sub.id,
       unsubscribe: () => {
@@ -827,8 +916,153 @@ export class RestlessClient {
   }
 
   private sendSubscribe(sub: Subscription): void {
-    if (this.send({ type: "subscribe", id: sub.id, query: sub.query, args: clone(sub.args) })) {
+    const frame: ClientFrame = {
+      type: "subscribe",
+      id: sub.id,
+      query: sub.query,
+      args: clone(sub.args),
+      // Fix 4: only while the replica is exactly the boot snapshot.
+      ...(sub.bootPendingCatchup && sub.bootSeq !== undefined
+        ? { bootSeq: sub.bootSeq }
+        : {}),
+    };
+    if (this.send(frame)) {
       sub.serverKnown = true;
+    }
+  }
+
+  /** Subscribe now, or after the in-flight edge boot settles so the
+   * subscribe can carry bootSeq. Boot is time-bounded and never
+   * rejects, so this cannot wedge a subscription. */
+  private maybeSubscribe(sub: Subscription): void {
+    this.startEdgeBoot(sub);
+    if (sub.bootPromise) {
+      const sessionAtStart = this.sessionId;
+      void sub.bootPromise.then(() => {
+        if (
+          this.connected &&
+          this.sessionId === sessionAtStart &&
+          this.subscriptions.get(sub.id) === sub &&
+          !sub.serverKnown
+        ) {
+          this.sendSubscribe(sub);
+        }
+      });
+      return;
+    }
+    this.sendSubscribe(sub);
+  }
+
+  /* ---------------- edge snapshot boot (fix 4) ---------------- */
+
+  private edgeBootUrl(sub: Subscription): string | null {
+    if (!this.edgeBoot) return null;
+    if (this.edgeBoot.queries && !this.edgeBoot.queries.includes(sub.query)) return null;
+    const configured = this.edgeBoot.snapshotUrl;
+    const template =
+      typeof configured === "function"
+        ? configured(sub.query, clone(sub.args))
+        : (configured ?? this.advertisedEdgeSnapshotUrl ?? undefined);
+    if (!template) return null;
+    if (!template.includes("{query}") && !template.includes("{args}")) {
+      return template; // exact (pinned chunk or latest-pointer) URL
+    }
+    return template
+      .replaceAll("{query}", encodeURIComponent(sub.query))
+      .replaceAll("{args}", encodeURIComponent(JSON.stringify(sub.args ?? {})));
+  }
+
+  /** Edge boot may still seed this replica: fetch in flight, or not
+   * started yet because the URL comes from welcome. Such subs are
+   * kept out of the hello piggyback (see openSocket). */
+  private edgeBootPending(sub: Subscription): boolean {
+    if (!this.edgeBoot) return false;
+    if (this.edgeBoot.queries && !this.edgeBoot.queries.includes(sub.query)) return false;
+    return sub.bootPromise !== null || (!sub.bootStarted && !sub.hasServerData);
+  }
+
+  private startEdgeBoot(sub: Subscription): void {
+    if (!this.edgeBoot || sub.bootStarted || sub.hasServerData) return;
+    const url = this.edgeBootUrl(sub);
+    if (!url) return; // no URL yet; welcome may advertise one
+    sub.bootStarted = true;
+    sub.bootPromise = this.fetchEdgeBoot(sub, url)
+      .catch((e) => {
+        this.edgeBoot?.onBootError?.(e, sub.query, clone(sub.args));
+      })
+      .finally(() => {
+        sub.bootPromise = null;
+      });
+  }
+
+  private async fetchEdgeBoot(sub: Subscription, url: string): Promise<void> {
+    const fetchImpl =
+      this.edgeBoot?.fetchImpl ??
+      (globalThis as { fetch?: typeof fetch }).fetch;
+    if (!fetchImpl) throw new Error("edgeBoot: no fetch implementation available");
+    const timeoutMs = this.edgeBoot?.timeoutMs ?? 3000;
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+    (timer as { unref?: () => void } | null)?.unref?.();
+    let body: unknown;
+    try {
+      const res = await fetchImpl(url, {
+        headers: { accept: "application/json" },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!res.ok) throw new Error(`edgeBoot: snapshot fetch ${res.status} for ${sub.query}`);
+      body = await res.json();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    // Envelope {hash, chunk, signature} or a bare chunk.
+    const envelope = body as { hash?: unknown; chunk?: unknown };
+    const chunk = (
+      envelope && typeof envelope === "object" && "chunk" in envelope
+        ? envelope.chunk
+        : body
+    ) as {
+      kind?: unknown;
+      query?: unknown;
+      args?: unknown;
+      data?: unknown;
+      seq?: unknown;
+    } | null;
+    if (!chunk || typeof chunk !== "object" || chunk.kind !== "snapshot") {
+      throw new Error(`edgeBoot: not a snapshot chunk for ${sub.query}`);
+    }
+    if (chunk.query !== sub.query) {
+      throw new Error(`edgeBoot: snapshot query ${String(chunk.query)} != ${sub.query}`);
+    }
+    if (chunk.args !== undefined && !deepEqual(chunk.args, sub.args ?? {})) {
+      throw new Error(`edgeBoot: snapshot args do not match subscription ${sub.query}`);
+    }
+    // Content-address check when the envelope carries a hash and
+    // WebCrypto is available: a tampered/stale-CDN chunk is rejected
+    // and we fall back to a server snapshot. (The HMAC signature is
+    // server-side only; the secret never reaches clients.)
+    if (typeof envelope?.hash === "string") {
+      const ok = await verifyChunkHash(chunk, envelope.hash);
+      if (ok === false) throw new Error(`edgeBoot: snapshot hash mismatch for ${sub.query}`);
+    }
+    if (this.subscriptions.get(sub.id) !== sub) return;
+    if (sub.hasServerData) return; // server snapshot/diff already won
+    sub.serverData = clone(chunk.data ?? null);
+    sub.hasServerData = true;
+    sub.bootSeq =
+      typeof chunk.seq === "number" && Number.isInteger(chunk.seq) && chunk.seq >= 0
+        ? chunk.seq
+        : undefined;
+    sub.bootPendingCatchup = sub.bootSeq !== undefined;
+    // A rev-stamped bootstrap value already on screen stays there;
+    // the socket catchup reconciles by rev. (Edge seq and server
+    // rev are unrelated clocks, so combined bootstrap+edgeBoot
+    // prefers whichever displayed first until the socket settles.)
+    if (sub.overlays.size === 0 && sub.bootstrapRev === 0) {
+      this.emit(sub, clone(sub.serverData));
     }
   }
 
@@ -970,5 +1204,46 @@ export class RestlessClient {
       this.pingWaiters.set(t, resolve);
       this.send({ type: "ping", t });
     });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Edge chunk hash verification (fix 4)                                */
+/* ------------------------------------------------------------------ */
+
+/** Canonical JSON (sorted keys), matching @restless/edge. Local copy
+ * so the client needs no dependency on the edge package. */
+function canonicalJSON(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    const encoded = JSON.stringify(value);
+    if (encoded === undefined) throw new TypeError("canonicalJSON: not JSON");
+    return encoded;
+  }
+  if (Array.isArray(value)) return `[${value.map(canonicalJSON).join(",")}]`;
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${canonicalJSON((value as Record<string, unknown>)[k])}`)
+    .join(",")}}`;
+}
+
+/**
+ * True/false when WebCrypto can check sha256(canonical chunk) against
+ * the envelope hash; null when it cannot (older runtime) — callers
+ * then accept the chunk over TLS as before.
+ */
+async function verifyChunkHash(chunk: unknown, hash: string): Promise<boolean | null> {
+  const subtle = (globalThis as { crypto?: Crypto }).crypto?.subtle;
+  if (!subtle || !/^[a-f0-9]{64}$/.test(hash)) return null;
+  try {
+    const digest = await subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(canonicalJSON(chunk)),
+    );
+    const hex = [...new Uint8Array(digest)]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    return hex === hash;
+  } catch {
+    return null;
   }
 }

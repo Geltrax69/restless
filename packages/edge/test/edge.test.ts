@@ -5,6 +5,7 @@ import { after, before, test } from 'node:test';
 import {
   canonicalJSON,
   createEdge,
+  createEdgeAutoPublisher,
   type SignedChunk,
 } from '../src/index.js';
 
@@ -216,4 +217,125 @@ test('handler honours custom maxAge / staleWhileRevalidate', async () => {
   } finally {
     srv.close();
   }
+});
+
+// --- fix 4: seq, latest pointer, auto-publisher, cache headers ---
+
+test('seq is part of the chunk; latest pointer tracks newest seq only', () => {
+  const edge = createEdge({ secret: SECRET });
+  const v1 = edge.publish('board', {}, { n: 1 }, { seq: 1 });
+  const v2 = edge.publish('board', {}, { n: 2 }, { seq: 2 });
+  assert.equal(v1.chunk.kind === 'snapshot' && v1.chunk.seq, 1);
+  assert.notEqual(v1.hash, v2.hash);
+  assert.equal(edge.latest('board', {})?.hash, v2.hash);
+  assert.equal(edge.verify(v2.signed), true);
+
+  // A stale republish must not move the pointer backwards.
+  edge.publish('board', {}, { n: 1 }, { seq: 1 });
+  assert.equal(edge.latest('board', {})?.hash, v2.hash);
+
+  // Args variants are independent pointers.
+  edge.publish('board', { id: 9 }, { n: 90 }, { seq: 3 });
+  assert.equal(edge.latest('board', { id: 9 })?.chunk.kind, 'snapshot');
+  assert.equal(edge.latest('board', {})?.hash, v2.hash);
+  assert.equal(edge.latest('nope', {}), undefined);
+
+  assert.throws(() => edge.publish('board', {}, {}, { seq: -1 }), TypeError);
+  assert.throws(() => edge.publish('board', {}, {}, { seq: 1.5 }), TypeError);
+});
+
+test('snapshotUrl / template shape', () => {
+  const edge = createEdge({ secret: SECRET });
+  assert.equal(edge.snapshotUrl('board', {}), '/edge/latest/board?args=%7B%7D');
+  assert.equal(
+    edge.snapshotUrl('a/b', { x: 1 }),
+    `/edge/latest/a%2Fb?args=${encodeURIComponent('{"x":1}')}`,
+  );
+  assert.equal(edge.snapshotUrlTemplate(), '/edge/latest/{query}?args={args}');
+});
+
+test('latest pointer: revalidation headers, ETag 304, moves on publish, 404 no-store', async () => {
+  const edge = createEdge({ secret: SECRET });
+  const first = edge.publish('board', {}, { n: 1 }, { seq: 1 });
+  const srv = createServer(edge.handler());
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = srv.address();
+    assert.ok(address && typeof address === 'object');
+    const base = `http://127.0.0.1:${address.port}`;
+    const latestUrl = `${base}${edge.snapshotUrl('board', {})}`;
+
+    const res = await fetch(latestUrl);
+    assert.equal(res.status, 200);
+    // Mutable pointer: revalidate (max-age=0) + SWR, strong ETag.
+    assert.equal(
+      res.headers.get('cache-control'),
+      'public, max-age=0, stale-while-revalidate=30',
+    );
+    assert.equal(res.headers.get('etag'), first.etag);
+    assert.equal(res.headers.get('content-location'), first.url);
+    const body = (await res.json()) as SignedChunk;
+    assert.equal(body.hash, first.hash);
+    assert.equal(edge.verify(body), true);
+    assert.equal(body.chunk.kind === 'snapshot' && body.chunk.seq, 1);
+
+    const revalidated = await fetch(latestUrl, {
+      headers: { 'If-None-Match': first.etag },
+    });
+    assert.equal(revalidated.status, 304);
+    assert.equal(revalidated.headers.get('etag'), first.etag);
+    assert.match(revalidated.headers.get('cache-control') ?? '', /max-age=0/);
+    assert.equal(await revalidated.text(), '');
+
+    // Publish a change: pointer moves, old ETag no longer matches,
+    // and the old immutable chunk is still served with long cache.
+    const second = edge.publish('board', {}, { n: 2 }, { seq: 2 });
+    const moved = await fetch(latestUrl, {
+      headers: { 'If-None-Match': first.etag },
+    });
+    assert.equal(moved.status, 200);
+    assert.equal(moved.headers.get('etag'), second.etag);
+    assert.equal(((await moved.json()) as SignedChunk).hash, second.hash);
+
+    const immutable = await fetch(`${base}${first.url}`);
+    assert.equal(immutable.status, 200);
+    assert.equal(
+      immutable.headers.get('cache-control'),
+      'public, max-age=31536000, stale-while-revalidate=86400',
+    );
+    assert.equal(immutable.headers.get('etag'), first.etag);
+    await immutable.text();
+
+    const missing = await fetch(`${base}${edge.snapshotUrl('unknown', {})}`);
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get('cache-control'), 'no-store');
+    await missing.text();
+
+    const badArgs = await fetch(`${base}/edge/latest/board?args=not-json`);
+    assert.equal(badArgs.status, 400);
+    assert.equal(badArgs.headers.get('cache-control'), 'no-store');
+    await badArgs.text();
+  } finally {
+    srv.close();
+  }
+});
+
+test('createEdgeAutoPublisher adapts edge to the server hook shape', () => {
+  const edge = createEdge({ secret: SECRET });
+  const pub = createEdgeAutoPublisher(edge, { baseUrl: 'https://cdn.example.com/' });
+  assert.equal(
+    pub.snapshotUrlTemplate,
+    'https://cdn.example.com/edge/latest/{query}?args={args}',
+  );
+  assert.equal(
+    pub.snapshotUrl('board', {}),
+    'https://cdn.example.com/edge/latest/board?args=%7B%7D',
+  );
+  const result = pub.publish('board', {}, { n: 1 }, { seq: 7 });
+  assert.equal(result.chunk.kind === 'snapshot' && result.chunk.seq, 7);
+  assert.equal(pub.latest('board', {})?.hash, result.hash);
+  assert.equal(pub.edge, edge);
+
+  const pathOnly = createEdgeAutoPublisher(createEdge({ secret: SECRET }));
+  assert.equal(pathOnly.snapshotUrlTemplate, '/edge/latest/{query}?args={args}');
 });

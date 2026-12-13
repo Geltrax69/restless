@@ -37,6 +37,8 @@ const bridge = createBridge(server, {
     'full-key': { scopes: ['*'], user: { id: 'svc' } },
   },
   rateLimit: { capacity: 60, refillPerSec: 10 }, // token bucket per API key
+  cors: { origins: ['https://app.example'] },     // off by default; true = any origin
+  openapi: { title: 'Tasks API', version: '1.0.0' },
 });
 
 bridge.onWebhook('stripe', async (payload, ctx) => {
@@ -60,14 +62,45 @@ createServer(bridge.handler()).listen(8080);
 |---|---|---|
 | `GET /queries/:name?args=<json>` | `x-api-key`, scope `query:<name>`/`query:*`/`*` | Without `?args=`, other query params become string args. Returns `{ data }`. |
 | `POST /actions/:name` | `x-api-key`, scope `action:<name>`/`action:*`/`*` | JSON body is the args. Returns `{ data }`. Locally registered actions (OpenAPI stubs) take precedence. |
-| `POST /webhooks/:name` | open by default (`requireWebhookApiKey: true` to gate) | `Idempotency-Key` header dedupes deliveries (bounded FIFO cache, in-flight too); duplicates return the original result with `x-idempotent-replay: true`. Failed handlers evict the key so retries reprocess. Returns `{ ok, deduped, data }`. |
+| `POST /webhooks/:name` | open by default (`requireWebhookApiKey: true` to gate; HMAC secret per webhook) | `Idempotency-Key` header dedupes deliveries (bounded FIFO cache, in-flight too); duplicates return the original result with `x-idempotent-replay: true`. Failed handlers evict the key so retries reprocess. Returns `{ ok, deduped, data }`. |
+| `GET /openapi.json` (alias `/docs.json`) | valid `x-api-key` when keys configured (`openapi.requireAuth` to override) | OpenAPI 3.0 spec generated from the live/action registry. `openapi: { enabled: false }` unserves it; `bridge.openApiSpec()` always works. |
 | `GET /healthz` | open | `{ ok: true }` |
 
-Errors are `{ error: { code, message } }` with protocol codes mapped to HTTP
-statuses (`unauthorized` 401, `forbidden` 403, `not_found` 404,
-`bad_request` 400, `conflict` 409, `rate_limited` 429 + `Retry-After`,
-`payload_too_large` 413, `internal` 500 with a generic message).
+Errors are one shape on every route:
+`{ error: { code, message, status, requestId } }` (+ `x-request-id`
+header), protocol codes mapped to HTTP statuses (`unauthorized` 401,
+`forbidden` 403, `not_found` 404, `bad_request` 400,
+`method_not_allowed` 405, `conflict` 409, `rate_limited` 429 +
+`Retry-After`, `payload_too_large` 413, `internal` 500 with a generic
+message — handler internals never leak).
 With no `apiKeys` configured the bridge is open — local development only.
+
+## OpenAPI generation, CORS, webhook signatures
+
+- **OpenAPI 3 out**: generated from the server registry
+  (`server.registry()` / `liveNames()`+`actionNames()` / handler
+  registries), local `registerAction` stubs, and webhooks; merge or
+  document an opaque server via `openapi: { queries, actions }`.
+  Handler `description`/`inputSchema`/`outputSchema` (server
+  `live`/`action` opts, registry entries, `registerAction` meta) become
+  summaries/schemas; undeclared args/data are honestly
+  `{type: object, additionalProperties: true}` — no runtime validation.
+  `generateOpenAPI(input)` is exported as a pure function.
+- **CORS**: off by default. `cors: true` allows any origin (`*`);
+  `cors: { origins: [...], credentials, methods, allowedHeaders,
+  exposedHeaders, maxAgeSec }` restricts. Preflight is answered before
+  auth/rate-limiting; disallowed origins get no
+  `Access-Control-Allow-Origin`; credentials mode echoes the origin.
+- **Webhook HMAC**: `onWebhook(name, fn, { secret })` or
+  `webhookSecrets: { name: secret }` requires header
+  `x-restless-signature` (configurable) to be `sha256=<hex>` HMAC-SHA256
+  of the raw body, or timestamped `t=<unix>,v1=<hex>` over
+  `<t>.<body>` (5-minute window, `toleranceSec`). Verified
+  constant-time before parsing/dedupe; failures are 401.
+  `signWebhookPayload` / `verifyWebhookSignature` are exported for
+  senders and tests.
+- Action `Idempotency-Key` is forwarded to `server.act(..., key)`;
+  `x-session-id` becomes `ctx.sessionId` (default `'bridge'`).
 
 ## OpenAPI import — honest scope
 

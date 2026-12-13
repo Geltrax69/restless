@@ -108,18 +108,19 @@ live queries model state, never an event log.
 
 ## Scaling, honestly
 
-This is a single-process design. One Node process holds sessions,
+Single-process by default: one Node process holds sessions,
 subscriptions, replay buffers and the idempotency cache in memory.
-That comfortably serves the demo/bench scale and a lot of real apps, and
-it is the limit: there is no cross-process session sharing, no pub/sub
-fan-out between instances, and no persistence of sessions or outbox
-server-side. Running two instances behind a load balancer today means
-sticky sessions and `publish()` only reaching clients on the instance
-that received the change. The roadmap (README) names the work: shared
-pub/sub for publish fan-out, externalised idempotency/session storage,
-and per-subscription recompute scheduling. Until then, scale vertically
-and keep live functions cheap — recompute is O(document) per affected
-subscription per action, with no incremental view maintenance.
+That comfortably serves the demo/bench scale and a lot of real apps.
+For several nodes behind a load balancer, pass shared stores
+(session / idempotency / pubsub — Redis adapter included, ioredis an
+optional peer): publish notices fan out so every node recomputes its
+own subscriptions, action dedupe is atomic across nodes, and
+sessions resume across nodes. See [multi-node.md](multi-node.md) for
+semantics and limits (app state itself is not replicated; Redis
+pub/sub is fire-and-forget; the adapter is mock-tested, live Redis
+UNVERIFIED). Either way, keep live functions cheap — recompute is
+O(document) per affected subscription per action, with no
+incremental view maintenance or per-subscription scheduling yet.
 
 ## Failure modes
 

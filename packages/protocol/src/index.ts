@@ -263,6 +263,12 @@ export interface PiggybackSubscription {
   id: string;
   query: string;
   args: unknown;
+  /**
+   * Additive (fix 4): publisher seq of an edge snapshot the client
+   * already booted from. When the server still holds that state it
+   * answers in `welcome.diffs` instead of `welcome.snapshots`.
+   */
+  bootSeq?: number;
 }
 
 /**
@@ -317,6 +323,12 @@ export interface SubscribeFrame {
   id: string;
   query: string;
   args: unknown;
+  /**
+   * Additive (fix 4): publisher seq of an edge snapshot the client
+   * already booted from. When the server still holds that state it
+   * answers with a diff from it instead of a full snapshot.
+   */
+  bootSeq?: number;
 }
 export interface UnsubscribeFrame {
   type: "unsubscribe";
@@ -350,10 +362,24 @@ export interface WelcomeFrame {
    * already existed unchanged get no snapshot (replay covers them).
    */
   snapshots?: SnapshotFrame[];
+  /**
+   * Diff catchups for piggybacked subscriptions that carried a
+   * `bootSeq` the server still holds (fix 4). Each carries its own
+   * `seq` (<= welcome.seq) and is also in the resume buffer.
+   */
+  diffs?: DiffFrame[];
   /** Per-subscription failures for piggybacked subscriptions. */
   subscriptionErrors?: ErrorFrame[];
   /** Highest `rev` among `snapshots`, when negotiated. */
   rev?: number;
+  /**
+   * Additive (fix 4): edge snapshot URL template for public queries,
+   * e.g. "https://cdn.example/edge/latest/{query}?args={args}".
+   * Clients substitute {query}/{args} (URI-encoded) to boot a replica
+   * from the CDN before/alongside subscribing. Absent when the server
+   * has no edge publisher configured.
+   */
+  edgeSnapshotUrl?: string;
 }
 export interface SnapshotFrame {
   type: "snapshot";
@@ -519,6 +545,9 @@ export function parseClientFrame(raw: unknown): ClientFrame {
           if (!isRecord(sub) || typeof sub.id !== "string" || typeof sub.query !== "string") {
             bad("hello.subscriptions[] need string id and query");
           }
+          if (sub.bootSeq !== undefined && (typeof sub.bootSeq !== "number" || !Number.isInteger(sub.bootSeq) || sub.bootSeq < 0)) {
+            bad("hello.subscriptions[].bootSeq must be a non-negative integer");
+          }
         }
       }
       if (r.capabilities !== undefined) {
@@ -538,6 +567,9 @@ export function parseClientFrame(raw: unknown): ClientFrame {
     }
     case "subscribe": {
       if (typeof r.id !== "string" || typeof r.query !== "string") bad("subscribe needs string id and query");
+      if (r.bootSeq !== undefined && (typeof r.bootSeq !== "number" || !Number.isInteger(r.bootSeq) || r.bootSeq < 0)) {
+        bad("subscribe.bootSeq must be a non-negative integer");
+      }
       return r as unknown as SubscribeFrame;
     }
     case "unsubscribe": {
@@ -579,11 +611,20 @@ export function parseServerFrame(raw: unknown): ServerFrame {
           if (parsed.type !== "snapshot") bad("welcome.snapshots[] must be snapshot frames");
         }
       }
+      if (r.diffs !== undefined) {
+        if (!Array.isArray(r.diffs)) bad("welcome.diffs must be an array");
+        for (const diffFrame of r.diffs as unknown[]) {
+          if (parseServerFrame(diffFrame).type !== "diff") bad("welcome.diffs[] must be diff frames");
+        }
+      }
       if (r.subscriptionErrors !== undefined) {
         if (!Array.isArray(r.subscriptionErrors)) bad("welcome.subscriptionErrors must be an array");
         for (const err of r.subscriptionErrors as unknown[]) {
           if (parseServerFrame(err).type !== "error") bad("welcome.subscriptionErrors[] must be error frames");
         }
+      }
+      if (r.edgeSnapshotUrl !== undefined && typeof r.edgeSnapshotUrl !== "string") {
+        bad("welcome.edgeSnapshotUrl must be a string");
       }
       return r as unknown as WelcomeFrame;
     }

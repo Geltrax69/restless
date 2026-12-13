@@ -1,0 +1,391 @@
+{
+  "generatedAt": "2026-12-13T11:48:19.932Z",
+  "node": "v24.22.1",
+  "method": {
+    "workload": "Same 100-task board as bench/results.json + bench/lownet-results.json; 5 readers.",
+    "shaping": "Userspace per-reader TCP proxy (token bucket + RTT/2 delay), as bench/lownet.mjs. Not tc/netem.",
+    "before": "Pre-fix numbers copied from bench/results.json (loopback) and bench/lownet-results.json (shaped) at run time. The noPiggybackNoCompression cold variant re-measures the old path in this harness and lands within ~1% of the pre-fix medians, validating the comparison.",
+    "limits": [
+      "No TCP congestion-control interaction, retransmission, jitter, radio behaviour, or TLS; real links differ, usually worse.",
+      "Single run per cell (5 readers for cold start); small differences are noise.",
+      "Edge snapshot origin bytes uncompressed (edge handler does not gzip); a CDN would compress + cache, so edge-boot wire bytes here are pessimistic vs production CDN, optimistic vs no cache.",
+      "Two-node bench uses shared in-memory stores in one process; live Redis UNVERIFIED.",
+      "Compression negotiated only when the client has an inflater (Node 24 DecompressionStream here; browsers likewise)."
+    ]
+  },
+  "coldStart": {
+    "2g": {
+      "kbps": 50,
+      "rttMs": 300,
+      "before": {
+        "restlessFirstVisibleMs": {
+          "n": 5,
+          "median": 2977,
+          "p95": 2978,
+          "mean": 2976.8
+        },
+        "pollingFirstVisibleMs": {
+          "n": 5,
+          "median": 2316,
+          "p95": 2317,
+          "mean": 2316
+        }
+      },
+      "after": {
+        "piggyback": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 1013,
+            "p95": 1014,
+            "mean": 1013.2
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 1013,
+            "p95": 1014,
+            "mean": 1013.2
+          },
+          "wireBytesDownPerReader": 1855.6
+        },
+        "bootstrap": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 632,
+            "p95": 633,
+            "mean": 631.8
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 1014,
+            "p95": 1015,
+            "mean": 1013.8
+          },
+          "wireBytesDownPerReader": 3317.4
+        },
+        "edgeBoot": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 2386,
+            "p95": 2387,
+            "mean": 2385.6
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 755,
+            "p95": 755,
+            "mean": 754.8
+          },
+          "wireBytesDownPerReader": 13290
+        },
+        "noPiggybackNoCompression": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 3004,
+            "p95": 3005,
+            "mean": 3003.8
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 738,
+            "p95": 738,
+            "mean": 737.8
+          },
+          "wireBytesDownPerReader": 12638
+        },
+        "polling": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 2299,
+            "p95": 2299,
+            "mean": 2298.8
+          },
+          "wireBytesDownPerReader": 12278
+        }
+      }
+    },
+    "3g": {
+      "kbps": 400,
+      "rttMs": 150,
+      "before": {
+        "restlessFirstVisibleMs": {
+          "n": 5,
+          "median": 717,
+          "p95": 719,
+          "mean": 717.2
+        },
+        "pollingFirstVisibleMs": {
+          "n": 5,
+          "median": 403,
+          "p95": 403,
+          "mean": 403
+        }
+      },
+      "after": {
+        "piggyback": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 386,
+            "p95": 386,
+            "mean": 385.6
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 386,
+            "p95": 386,
+            "mean": 385.6
+          },
+          "wireBytesDownPerReader": 1855.6
+        },
+        "bootstrap": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 206,
+            "p95": 207,
+            "mean": 205.8
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 390,
+            "p95": 391,
+            "mean": 390.4
+          },
+          "wireBytesDownPerReader": 3320.6
+        },
+        "edgeBoot": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 422,
+            "p95": 425,
+            "mean": 422.6
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 327,
+            "p95": 327,
+            "mean": 327
+          },
+          "wireBytesDownPerReader": 13290
+        },
+        "noPiggybackNoCompression": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 718,
+            "p95": 719,
+            "mean": 717.6
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 321,
+            "p95": 321,
+            "mean": 320.6
+          },
+          "wireBytesDownPerReader": 12639
+        },
+        "polling": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 402,
+            "p95": 403,
+            "mean": 402.4
+          },
+          "wireBytesDownPerReader": 12278
+        }
+      }
+    },
+    "slow-4g": {
+      "kbps": 1600,
+      "rttMs": 80,
+      "before": {
+        "restlessFirstVisibleMs": {
+          "n": 5,
+          "median": 311,
+          "p95": 311,
+          "mean": 310.6
+        },
+        "pollingFirstVisibleMs": {
+          "n": 5,
+          "median": 145,
+          "p95": 145,
+          "mean": 145
+        }
+      },
+      "after": {
+        "piggyback": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 223,
+            "p95": 224,
+            "mean": 223
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 223,
+            "p95": 224,
+            "mean": 223
+          },
+          "wireBytesDownPerReader": 1857.2
+        },
+        "bootstrap": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 103,
+            "p95": 104,
+            "mean": 103
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 228,
+            "p95": 232,
+            "mean": 228.6
+          },
+          "wireBytesDownPerReader": 3321.2
+        },
+        "edgeBoot": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 156,
+            "p95": 156,
+            "mean": 155.8
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 172,
+            "p95": 172,
+            "mean": 172
+          },
+          "wireBytesDownPerReader": 13291
+        },
+        "noPiggybackNoCompression": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 313,
+            "p95": 314,
+            "mean": 313.4
+          },
+          "connectMs": {
+            "n": 5,
+            "median": 169,
+            "p95": 169,
+            "mean": 169
+          },
+          "wireBytesDownPerReader": 12639
+        },
+        "polling": {
+          "firstVisibleMs": {
+            "n": 5,
+            "median": 146,
+            "p95": 146,
+            "mean": 145.6
+          },
+          "wireBytesDownPerReader": 12278
+        }
+      }
+    }
+  },
+  "bulk": {
+    "before": {
+      "restlessBytesPerMutationPerReader": 10874,
+      "pollingBytesPerMutationPerReader": 1298.5
+    },
+    "after": {
+      "restless": {
+        "mutations": 10,
+        "readerPayloadBytes": 49476,
+        "bytesPerMutationPerReader": 989.5,
+        "emitsPerReader": 10,
+        "burst50": {
+          "ms": 173,
+          "readerPayloadBytes": 5085,
+          "emitsPerReader": 2
+        }
+      },
+      "restlessNoCompressionNoBulkSnapshot": {
+        "mutations": 10,
+        "readerPayloadBytes": 539611,
+        "bytesPerMutationPerReader": 10792.2,
+        "emitsPerReader": 10,
+        "burst50": {
+          "ms": 160,
+          "readerPayloadBytes": 14330,
+          "emitsPerReader": 2
+        }
+      },
+      "polling": {
+        "mutations": 10,
+        "readerPayloadBytes": 65015,
+        "bytesPerMutationPerReader": 1300.3
+      }
+    }
+  },
+  "edge": {
+    "snapshotBytes": 12326,
+    "coldFetchMs": {
+      "n": 10,
+      "median": 1,
+      "p95": 3,
+      "mean": 1.3
+    },
+    "revalidate304": {
+      "status": 304,
+      "bytes": 0,
+      "ms": {
+        "n": 10,
+        "median": 1,
+        "p95": 1,
+        "mean": 0.9
+      }
+    },
+    "note": "Loopback origin fetch. A CDN hit removes origin RTT; browser cache + 304 removes the body. Edge handler does not gzip; CDN compression not modelled."
+  },
+  "twoNode": {
+    "fanoutActionToVisibleMs": {
+      "n": 30,
+      "median": 7,
+      "p95": 7,
+      "mean": 6
+    },
+    "idempotencyHandlerRunsForSameKeyAcrossNodes": 1,
+    "freshConnectOtherNodeMs": 4,
+    "note": "Shared in-memory stores (same process). Redis adapter is mock-tested only; live Redis latency UNVERIFIED. Before: single-node only, no fanout existed."
+  },
+  "bridgeCli": {
+    "bridgeQueryMs": {
+      "n": 30,
+      "median": 1,
+      "p95": 2,
+      "mean": 1.5
+    },
+    "bridgeActionMs": {
+      "n": 30,
+      "median": 1,
+      "p95": 2,
+      "mean": 1.2
+    },
+    "openapi": {
+      "ms": 12,
+      "paths": 5
+    },
+    "cliQueryMs": {
+      "n": 5,
+      "median": 127,
+      "p95": 133,
+      "mean": 128
+    },
+    "cliActionMs": {
+      "n": 5,
+      "median": 138,
+      "p95": 152,
+      "mean": 134.6
+    },
+    "cliTailFirstFrameMs": 123,
+    "note": "Loopback. CLI numbers include Node process spawn per invocation. Before: no query/action/tail commands, no OpenAPI generation."
+  },
+  "remainingLosses": [
+    "Bulk bytes now beat polling at the measured timing (500 ms poll, 40 ms mutations), but the mechanism still favours polling as the poll interval grows: polls coalesce many rewrites into one fetch per interval (at worse staleness), while Restless pushes every revision, compressed. Not measured at other intervals.",
+    "Piggyback alone still loses cold start to a single polling GET on slow-4G (extra WS handshake RTTs); bootstrap (parallel HTTP) is what wins every profile, at ~1.8x the wire bytes of piggyback alone.",
+    "Edge-boot first-visible on a cold cache pays the full uncompressed snapshot over the shaped link; piggyback+compression can beat it when the socket connects immediately. Edge boot wins when the snapshot is CDN/browser cached or rendered before the socket opens.",
+    "Bootstrap races a second HTTP request: on very slow links it can contend with the socket for the same bandwidth; first-visible is whichever lands first, wire bytes are higher.",
+    "Multi-node edge publisher seq and server rev are per-node clocks; edge auto-publish from multiple nodes is not coordinated (last writer wins at the edge).",
+    "Live Redis stores UNVERIFIED (adapter mock-tested only); two-node numbers are in-process memory stores."
+  ]
+}

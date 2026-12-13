@@ -14,6 +14,7 @@ export async function cmdReplay(
   url: string | undefined,
   delayMs: number,
   timeoutMs: number,
+  token?: string,
 ): Promise<number> {
   if (!file || !url) {
     console.error('usage: restless replay <logfile> <ws-url> [--delay ms] [--timeout ms]');
@@ -31,7 +32,17 @@ export async function cmdReplay(
     console.error(`error: invalid JSON on line(s) ${badLines.join(', ')}`);
     return 1;
   }
-  const clientFrames = frames.filter((f) => f && CLIENT_TYPES.has(String(f.type)));
+  const clientFrames = frames
+    .filter((f) => f && CLIENT_TYPES.has(String(f.type)))
+    .map((f) => {
+      // Frame logs redact hello tokens; --token puts a real one back.
+      if (f!.type === 'hello' && token !== undefined) return { ...f, token };
+      if (f!.type === 'hello' && f!.token === '[redacted]') {
+        const { token: _redacted, ...rest } = f!;
+        return rest;
+      }
+      return f;
+    });
   if (clientFrames.length === 0) {
     console.error('error: log contains no client frames (hello/subscribe/unsubscribe/action/ping)');
     return 1;

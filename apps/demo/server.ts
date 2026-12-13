@@ -57,6 +57,13 @@ function splitCtxArgs(a: unknown, b: unknown): { ctx: any; args: any } {
 
 const restless = createRestlessServer({
   auth: (token?: string) => (token === 'demo' ? { id: 'demo-user', name: 'Demo user' } : null),
+  // Dev-only debug HTTP endpoint, OFF unless explicitly enabled:
+  //   RESTLESS_DEBUG=1 npm run demo
+  //   restless query tasks --url http://127.0.0.1:4731
+  // Optional RESTLESS_DEBUG_TOKEN requires x-restless-debug-token.
+  ...(process.env.RESTLESS_DEBUG === '1'
+    ? { debug: { token: process.env.RESTLESS_DEBUG_TOKEN || undefined, user: { id: 'demo-user' } } }
+    : {}),
 });
 
 restless.live('tasks', () => board());
@@ -118,7 +125,9 @@ const vendorRoots: Record<string, string> = {
   protocol: join(repoRoot, 'packages', 'protocol', 'dist'),
 };
 
+const debugHandler = restless.debugHandler();
 const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  if (await debugHandler(req, res)) return; // no-op unless RESTLESS_DEBUG=1
   const url = new URL(req.url ?? '/', 'http://localhost');
   const path = decodeURIComponent(url.pathname);
 
