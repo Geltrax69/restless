@@ -19,20 +19,12 @@
  *   the handler. Scope is user-id (when auth provides one) + action
  *   name + key, so a resend after a lost session still dedupes for
  *   authenticated users; anonymous dedupe is per-session.
- * - Cold start (issue #15): `hello` may piggyback auth +
- *   subscriptions + a resume token; snapshots ride inside the first
- *   `welcome` frame, so first render is one round trip after the
- *   socket opens. An optional HTTP snapshot bootstrap
- *   (POST <path>/bootstrap, served by listen() or handleBootstrap())
- *   can race the socket; snapshots carry a server-wide `rev` and
- *   the client reconciles by rev so stale state never wins.
- * - Bulk (issue #16): negotiated sessions coalesce diffs over a
- *   short window into one `batch` frame (latest state per
- *   subscription wins inside the window), large payloads are
- *   zlib-compressed above a threshold, and a diff that is nearly
- *   as large as the document is replaced by a (compressed)
- *   snapshot. All negotiated in hello.capabilities; old clients
- *   get the original frame shapes, unbatched and uncompressed.
+ * - Multi-node (opt-in): pass shared `stores` (session /
+ *   idempotency / pubsub — see ./stores.ts and
+ *   `@restless/server/redis`) and every node fans publish notices
+ *   out to the others, dedupes actions across nodes, and can resume
+ *   sessions created elsewhere. Without stores, behaviour is the
+ *   single-process in-memory original, unchanged.
  * - Backpressure: if a socket's bufferedAmount exceeds the threshold
  *   (default 1 MiB), diffs for that socket are coalesced — only the
  *   latest state per subscription is kept, and one diff (from the
@@ -42,9 +34,8 @@
  *   retained so the client can resume.
  */
 
-import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { deflateSync, gzipSync } from "node:zlib";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   PROTOCOL_VERSION,
@@ -52,18 +43,11 @@ import {
   clone,
   deepEqual,
   diff,
-  encodeBase64,
   parseClientFrame,
   type AckFrame,
-  type BatchFrame,
-  type BootstrapResponse,
-  type ClientCapabilities,
   type ClientFrame,
-  type CompressedFrame,
   type DiffFrame,
   type ErrorFrame,
-  type NegotiatedCapabilities,
-  type PiggybackSubscription,
   type ServerFrame,
   type SnapshotFrame,
   type WelcomeFrame,
@@ -71,6 +55,23 @@ import {
 
 export { RestlessError } from "@restless/protocol";
 export type { RestlessErrorCode } from "@restless/protocol";
+export {
+  MemoryIdempotencyStore,
+  MemoryPubSub,
+  MemorySessionStore,
+  createMemoryStores,
+} from "./stores.js";
+export type {
+  IdempotencyRecord,
+  IdempotencyStore,
+  PubSubHandler,
+  PubSubStore,
+  RestlessStores,
+  SessionStore,
+  StoredSession,
+  StoredSubscription,
+} from "./stores.js";
+import type { RestlessStores, StoredSession } from "./stores.js";
 
 export interface HandlerContext {
   /** Whatever `auth(token)` returned (null when no auth configured). */
@@ -108,42 +109,33 @@ export interface RestlessServerOptions {
   /** Default upgrade path for attach()/listen(). Default "/restless". */
   path?: string;
   /**
-   * Diff-coalescing window for negotiated batch sessions, ms.
-   * Default 4. 0 = coalesce only within the same turn; negative
-   * disables batching server-side. Clients may request a window in
-   * hello.capabilities.batchWindowMs, clamped to maxBatchWindowMs.
+   * Shared stores for multi-node deployments. Any subset may be
+   * supplied; omitted stores keep the single-node in-memory
+   * behaviour. See docs/multi-node.md. The server never closes
+   * stores it was given — their lifecycle is the caller's.
    */
-  batchWindowMs?: number;
-  /** Cap for client-requested batch windows. Default 50. */
-  maxBatchWindowMs?: number;
-  /** Flush a batch early at this many queued frames. Default 100. */
-  maxBatchFrames?: number;
-  /** Flush a batch early at ~this many queued bytes. Default 256 KiB. */
-  maxBatchBytes?: number;
-  /**
-   * Compress outbound data frames at/above this many bytes for
-   * sessions that negotiated zlib (only when smaller). Default
-   * 1024. Infinity/negative disables compression. Also the gzip
-   * threshold for HTTP bootstrap responses.
-   */
-  compressionThresholdBytes?: number;
-  /**
-   * Replace a diff with a snapshot when the diff frame is at least
-   * this fraction of the snapshot frame's size (negotiated
-   * bulkSnapshot sessions only). Default 0.85. <=0 or Infinity
-   * disables the substitution.
-   */
-  bulkSnapshotRatio?: number;
-  /** Minimum diff-frame bytes before bulk substitution. Default 512. */
-  bulkSnapshotMinBytes?: number;
-  /** HTTP bootstrap path. Default "<path>/bootstrap". */
-  bootstrapPath?: string;
-  /** CORS origin for bootstrap responses, or false. Default "*". */
-  bootstrapCorsOrigin?: string | false;
-  /** Max bootstrap request body bytes. Default 64 KiB. */
-  maxBootstrapBodyBytes?: number;
-  /** Max piggybacked/bootstrap subscriptions per request. Default 100. */
-  maxSubscriptionsPerHello?: number;
+  stores?: RestlessStores;
+  /** Identity of this node in pub/sub notices and store records.
+   *  Default: a random UUID per server instance. */
+  nodeId?: string;
+  /** Pub/sub channel for publish fan-out. Default "restless:publish". */
+  pubsubChannel?: string;
+  /** How long a settled idempotency result is kept in a shared
+   *  store. Default 1 hour. (Built-in cache: `idempotencyCacheSize`.) */
+  idempotencyTtlMs?: number;
+  /** How long a shared-store idempotency claim may stay pending
+   *  before another node may take it over. Must exceed your longest
+   *  handler runtime. Default 30 s. */
+  idempotencyPendingTtlMs?: number;
+  /** Poll interval while waiting on another node's pending
+   *  idempotency claim. Default 15 ms. */
+  idempotencyPollMs?: number;
+  /** Called when a store operation fails in a place where the
+   *  request itself can still succeed (session persistence, pub/sub
+   *  broadcast, recording a settled result). Default: swallowed.
+   *  Idempotency claim/read failures are NOT swallowed — the action
+   *  fails closed rather than risk running twice. */
+  onStoreError?: (error: unknown, operation: string) => void;
 }
 
 interface Subscription {
@@ -164,13 +156,8 @@ interface Subscription {
   chain: Promise<void>;
 }
 
-type BatchEntry =
-  | { kind: "sub"; id: string; bytes: number }
-  | { kind: "frame"; frame: SnapshotFrame | AckFrame; bytes: number };
-
 interface Session {
   id: string;
-  resumeToken: string;
   user: unknown;
   seq: number;
   buffer: ServerFrame[]; // data frames with seq, oldest first
@@ -178,12 +165,7 @@ interface Session {
   socket: WebSocket | null;
   coalesceTimer: ReturnType<typeof setTimeout> | null;
   expiryTimer: ReturnType<typeof setTimeout> | null;
-  /** Negotiated features for the current connection; null = old client. */
-  negotiated: NegotiatedCapabilities | null;
-  batchQueue: BatchEntry[];
-  batchBytes: number;
-  batchTimer: ReturnType<typeof setTimeout> | null;
-  batchScheduled: boolean;
+  persistTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface Handler {
@@ -203,9 +185,6 @@ export class RestlessServer {
   private liveHandlers = new Map<string, Handler>();
   private actionHandlers = new Map<string, Handler>();
   private sessions = new Map<string, Session>();
-  private sessionsByToken = new Map<string, Session>();
-  /** Server-wide monotonic revision for bootstrap reconciliation. */
-  private revision = 0;
   private idempotency = new Map<string, IdempotencyEntry>();
   private wss: WebSocketServer | null = null;
   private httpServer: HttpServer | null = null;
@@ -220,17 +199,16 @@ export class RestlessServer {
   private readonly hardBackpressureBytes: number;
   private readonly coalesceMaxMs: number;
   private readonly defaultPath: string;
-  private readonly batchWindowMs: number;
-  private readonly maxBatchWindowMs: number;
-  private readonly maxBatchFrames: number;
-  private readonly maxBatchBytes: number;
-  private readonly compressionThresholdBytes: number;
-  private readonly bulkSnapshotRatio: number;
-  private readonly bulkSnapshotMinBytes: number;
-  private readonly bootstrapPath: string;
-  private readonly bootstrapCorsOrigin: string | false;
-  private readonly maxBootstrapBodyBytes: number;
-  private readonly maxSubscriptionsPerHello: number;
+  private readonly stores: RestlessStores;
+  private readonly nodeId: string;
+  private readonly pubsubChannel: string;
+  private readonly idempotencyTtlMs: number;
+  private readonly idempotencyPendingTtlMs: number;
+  private readonly idempotencyPollMs: number;
+  private readonly onStoreError?: RestlessServerOptions["onStoreError"];
+  private pubsubReady: Promise<void> | null = null;
+  private pubsubUnsubscribe: (() => Promise<void>) | null = null;
+  private pendingPersists = new Set<Promise<void>>();
 
   constructor(options: RestlessServerOptions = {}) {
     this.authFn = options.auth;
@@ -241,44 +219,53 @@ export class RestlessServer {
     this.hardBackpressureBytes = options.hardBackpressureBytes ?? 16 * 1024 * 1024;
     this.coalesceMaxMs = options.coalesceMaxMs ?? 1000;
     this.defaultPath = options.path ?? DEFAULT_PATH;
-    this.batchWindowMs = options.batchWindowMs ?? 4;
-    this.maxBatchWindowMs = options.maxBatchWindowMs ?? 50;
-    this.maxBatchFrames = Math.max(1, options.maxBatchFrames ?? 100);
-    this.maxBatchBytes = Math.max(1, options.maxBatchBytes ?? 256 * 1024);
-    this.compressionThresholdBytes = options.compressionThresholdBytes ?? 1024;
-    this.bulkSnapshotRatio = options.bulkSnapshotRatio ?? 0.85;
-    this.bulkSnapshotMinBytes = options.bulkSnapshotMinBytes ?? 512;
-    this.bootstrapPath = options.bootstrapPath ?? `${this.defaultPath}/bootstrap`;
-    this.bootstrapCorsOrigin = options.bootstrapCorsOrigin ?? "*";
-    this.maxBootstrapBodyBytes = options.maxBootstrapBodyBytes ?? 64 * 1024;
-    this.maxSubscriptionsPerHello = Math.max(1, options.maxSubscriptionsPerHello ?? 100);
+    this.stores = options.stores ?? {};
+    this.nodeId = options.nodeId ?? randomUUID();
+    this.pubsubChannel = options.pubsubChannel ?? "restless:publish";
+    this.idempotencyTtlMs = options.idempotencyTtlMs ?? 60 * 60 * 1000;
+    this.idempotencyPendingTtlMs = options.idempotencyPendingTtlMs ?? 30 * 1000;
+    this.idempotencyPollMs = options.idempotencyPollMs ?? 15;
+    this.onStoreError = options.onStoreError;
+    if (this.stores.pubsub) {
+      // Subscribe eagerly so notices are not missed between
+      // construction and listen(); listen() and ready() await this.
+      const pubsub = this.stores.pubsub;
+      this.pubsubReady = pubsub
+        .subscribe(this.pubsubChannel, (message) => this.onRemotePublish(message))
+        .then((unsubscribe) => {
+          this.pubsubUnsubscribe = unsubscribe;
+        });
+      // Avoid an unhandled rejection if nobody awaits ready();
+      // awaiters of pubsubReady still see the failure.
+      this.pubsubReady.catch(() => { /* surfaced via ready()/listen() */ });
+    }
   }
 
-  private nextRev(): number {
-    return ++this.revision;
+  /** Resolves once the pub/sub subscription (if any) is live, so
+   *  this node cannot miss another node's publish notices.
+   *  `listen()` already awaits it; call it yourself when using
+   *  `attach()` or programmatic-only access. */
+  async ready(): Promise<void> {
+    if (this.pubsubReady) await this.pubsubReady;
   }
 
-  private negotiate(caps: ClientCapabilities | undefined): NegotiatedCapabilities | null {
-    if (!caps) return null;
-    const batch = caps.batch === true && this.batchWindowMs >= 0;
-    const requested = caps.batchWindowMs ?? this.batchWindowMs;
-    const compressionEnabled =
-      Number.isFinite(this.compressionThresholdBytes) && this.compressionThresholdBytes >= 0;
-    return {
-      piggyback: caps.piggyback === true,
-      batch,
-      compression:
-        compressionEnabled && (caps.compression === true || caps.compression === "zlib")
-          ? "zlib"
-          : null,
-      bulkSnapshot:
-        caps.bulkSnapshot === true &&
-        this.bulkSnapshotRatio > 0 &&
-        Number.isFinite(this.bulkSnapshotRatio),
-      batchWindowMs: batch ? Math.min(Math.max(0, requested), this.maxBatchWindowMs) : 0,
-      compressionThresholdBytes: this.compressionThresholdBytes,
-      bulkSnapshotRatio: this.bulkSnapshotRatio,
-    };
+  /** Flush pending session-store writes. Useful before shutdown
+   *  and in tests; `close()` calls it too. */
+  async flushStores(): Promise<void> {
+    for (const session of this.sessions.values()) {
+      if (session.persistTimer) {
+        clearTimeout(session.persistTimer);
+        session.persistTimer = null;
+        this.persistSessionNow(session);
+      }
+    }
+    await Promise.all([...this.pendingPersists]);
+  }
+
+  private storeError(error: unknown, operation: string): void {
+    try {
+      this.onStoreError?.(error, operation);
+    } catch { /* a broken error handler must not break the server */ }
   }
 
   /* ---------------- registration ---------------- */
@@ -351,6 +338,12 @@ export class RestlessServer {
    * with args, only subscriptions whose args deep-equal them.
    */
   async publish(query?: string, args?: unknown): Promise<void> {
+    await this.publishLocal(query, args);
+    await this.broadcastPublish(query, args);
+  }
+
+  /** Recompute only this node's subscriptions (no fan-out). */
+  private async publishLocal(query?: string, args?: unknown): Promise<void> {
     const jobs: Promise<void>[] = [];
     for (const session of this.sessions.values()) {
       for (const sub of session.subscriptions.values()) {
@@ -360,6 +353,42 @@ export class RestlessServer {
       }
     }
     await Promise.all(jobs);
+  }
+
+  /** Tell other nodes to recompute. Fire-and-report: a pub/sub
+   *  failure must not fail the action that already ran locally, so
+   *  it goes to onStoreError instead of throwing. */
+  private async broadcastPublish(query?: string, args?: unknown): Promise<void> {
+    if (!this.stores.pubsub) return;
+    try {
+      await this.stores.pubsub.publish(
+        this.pubsubChannel,
+        JSON.stringify({
+          v: 1,
+          origin: this.nodeId,
+          ...(query !== undefined ? { query } : {}),
+          ...(args !== undefined ? { args } : {}),
+        }),
+      );
+    } catch (e) {
+      this.storeError(e, "pubsub.publish");
+    }
+  }
+
+  private onRemotePublish(message: string): void {
+    let notice: { origin?: unknown; query?: unknown; args?: unknown };
+    try {
+      notice = JSON.parse(message) as typeof notice;
+    } catch {
+      return; // foreign/malformed traffic on the channel: ignore
+    }
+    if (!notice || typeof notice !== "object") return;
+    if (notice.origin === this.nodeId) return; // our own echo
+    const query = typeof notice.query === "string" ? notice.query : undefined;
+    // Notices without a query mean "everything"; args only ever
+    // accompany a query (see publish()).
+    void this.publishLocal(query, query === undefined ? undefined : notice.args)
+      .catch((e) => this.storeError(e, "pubsub.recompute"));
   }
 
   private recompute(session: Session, sub: Subscription): Promise<void> {
@@ -413,163 +442,19 @@ export class RestlessServer {
         return;
       }
     }
-    if (session.negotiated?.batch && socket && socket.readyState === WebSocket.OPEN) {
-      this.enqueueSub(session, sub);
-      return;
-    }
     this.sendDiffNow(session, sub);
   }
 
-  /** Assign seq (and rev on negotiated sessions) to a data frame. */
-  private stamp<T extends SnapshotFrame | DiffFrame | AckFrame>(session: Session, frame: T): T {
-    frame.seq = ++session.seq;
-    if (session.negotiated) frame.rev = this.nextRev();
-    else this.nextRev(); // keep rev a true server-wide clock
-    return frame;
-  }
-
-  /**
-   * Build the frame that brings the client from lastSent to the
-   * subscription's latest state: normally a diff, but a snapshot
-   * when the diff is bulk (nearly document-sized) and the session
-   * negotiated bulkSnapshot — the snapshot is no larger, cheaper
-   * to apply, and compresses at least as well. Returns null when
-   * the client is already current. Updates lastSent.
-   */
-  private buildSubFrame(session: Session, sub: Subscription): SnapshotFrame | DiffFrame | null {
+  private sendDiffNow(session: Session, sub: Subscription): void {
     const target = sub.hasLatest ? sub.latest : sub.pending;
     sub.hasPending = false;
-    if (sub.hasSent && deepEqual(sub.lastSent, target)) return null;
-    let frame: SnapshotFrame | DiffFrame;
-    if (!sub.hasSent) {
-      frame = {
-        type: "snapshot", id: sub.id, query: sub.query,
-        args: clone(sub.args), data: clone(target), seq: 0,
-      };
-    } else {
-      const patch = diff(sub.lastSent, target);
-      const diffFrame: DiffFrame = { type: "diff", id: sub.id, seq: 0, patch };
-      frame = diffFrame;
-      if (session.negotiated?.bulkSnapshot) {
-        const diffBytes = JSON.stringify(diffFrame).length;
-        if (diffBytes >= this.bulkSnapshotMinBytes) {
-          const snapshotFrame: SnapshotFrame = {
-            type: "snapshot", id: sub.id, query: sub.query,
-            args: clone(sub.args), data: clone(target), seq: 0,
-          };
-          const snapshotBytes = JSON.stringify(snapshotFrame).length;
-          if (diffBytes >= this.bulkSnapshotRatio * snapshotBytes) frame = snapshotFrame;
-        }
-      }
-    }
+    if (sub.hasSent && deepEqual(sub.lastSent, target)) return;
+    const patch = sub.hasSent ? diff(sub.lastSent, target) : diff(undefined, target);
+    const frame: DiffFrame = { type: "diff", id: sub.id, seq: ++session.seq, patch };
     sub.lastSent = clone(target);
     sub.hasSent = true;
-    return this.stamp(session, frame);
-  }
-
-  private sendDiffNow(session: Session, sub: Subscription): void {
-    // Queued batch entries are older; they must land first or the
-    // patch base for this diff would not match the client replica.
-    this.flushBatch(session);
-    const frame = this.buildSubFrame(session, sub);
-    if (!frame) return;
     this.bufferFrame(session, frame);
     this.sendRaw(session, frame);
-  }
-
-  /* ---------------- batching (issue #16) ---------------- */
-
-  private enqueueSub(session: Session, sub: Subscription): void {
-    // Coalesce inside the window: one entry per subscription, and
-    // the frame is built at flush time from lastSent to the then-
-    // latest state, so intermediate states cost zero bytes.
-    if (!session.batchQueue.some((e) => e.kind === "sub" && e.id === sub.id)) {
-      const bytes = JSON.stringify(sub.latest ?? null).length;
-      session.batchQueue.push({ kind: "sub", id: sub.id, bytes });
-      session.batchBytes += bytes;
-    }
-    this.afterEnqueue(session);
-  }
-
-  /** Queue a snapshot/ack frame, or send it now if not batching. */
-  private enqueueFrame(session: Session, frame: SnapshotFrame | AckFrame): void {
-    const socket = session.socket;
-    if (session.negotiated?.batch && socket && socket.readyState === WebSocket.OPEN) {
-      const bytes = JSON.stringify(frame).length;
-      session.batchQueue.push({ kind: "frame", frame, bytes });
-      session.batchBytes += bytes;
-      this.afterEnqueue(session);
-      return;
-    }
-    this.flushBatch(session);
-    this.stamp(session, frame);
-    this.bufferFrame(session, frame);
-    this.sendRaw(session, frame);
-  }
-
-  private afterEnqueue(session: Session): void {
-    if (
-      session.batchQueue.length >= this.maxBatchFrames ||
-      session.batchBytes >= this.maxBatchBytes
-    ) {
-      this.flushBatch(session);
-      return;
-    }
-    if (session.batchScheduled) return;
-    session.batchScheduled = true;
-    const windowMs = session.negotiated?.batchWindowMs ?? 0;
-    if (windowMs <= 0) {
-      queueMicrotask(() => {
-        session.batchScheduled = false;
-        this.flushBatch(session);
-      });
-    } else {
-      session.batchTimer = setTimeout(() => {
-        session.batchTimer = null;
-        session.batchScheduled = false;
-        this.flushBatch(session);
-      }, windowMs);
-      session.batchTimer.unref?.();
-    }
-  }
-
-  /**
-   * Send everything queued as one batch frame (or a single bare
-   * frame when only one is queued — no wrapper overhead). Frames
-   * are seq-stamped and buffered for resume at flush time, in
-   * queue order. Safe to call when disconnected: frames are built
-   * and buffered for replay, just not sent.
-   */
-  private flushBatch(session: Session): void {
-    if (session.batchTimer) {
-      clearTimeout(session.batchTimer);
-      session.batchTimer = null;
-    }
-    session.batchScheduled = false;
-    if (session.batchQueue.length === 0) return;
-    const entries = session.batchQueue;
-    session.batchQueue = [];
-    session.batchBytes = 0;
-    const frames: (SnapshotFrame | DiffFrame | AckFrame)[] = [];
-    for (const entry of entries) {
-      let frame: SnapshotFrame | DiffFrame | AckFrame | null;
-      if (entry.kind === "sub") {
-        const sub = session.subscriptions.get(entry.id);
-        frame = sub ? this.buildSubFrame(session, sub) : null;
-      } else {
-        frame = this.stamp(session, entry.frame);
-      }
-      if (frame) {
-        this.bufferFrame(session, frame);
-        frames.push(frame);
-      }
-    }
-    if (frames.length === 0) return;
-    const payload: ServerFrame =
-      frames.length === 1
-        ? frames[0]
-        : { type: "batch", seq: frames[frames.length - 1].seq, frames } satisfies BatchFrame;
-    this.sendPayload(session, payload);
   }
 
   private scheduleCoalesceFlush(session: Session): void {
@@ -625,13 +510,10 @@ export class RestlessServer {
 
   /** Start a standalone http+WS server. Port 0 picks a free port. */
   async listen(port: number, host?: string): Promise<{ port: number; close: () => Promise<void> }> {
-    const httpServer = createServer((req, res) => {
-      void this.handleBootstrap(req, res).then((handled) => {
-        if (!handled && !res.headersSent) {
-          res.writeHead(404, { "content-type": "text/plain" });
-          res.end("restless: websocket endpoint is " + this.defaultPath + "\n");
-        }
-      });
+    await this.ready();
+    const httpServer = createServer((_req, res) => {
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("restless: websocket endpoint is " + this.defaultPath + "\n");
     });
     this.httpServer = httpServer;
     this.attach(httpServer);
@@ -645,176 +527,25 @@ export class RestlessServer {
     return { port: actualPort, close: () => this.close() };
   }
 
-  /**
-   * HTTP snapshot bootstrap (issue #15): POST <bootstrapPath> with
-   * { token?, subscriptions: [{id, query, args}] } (or a Bearer
-   * token). Returns snapshots with server-wide `rev`s so a client
-   * can render before the socket finishes connecting and then
-   * reconcile by rev. Served automatically by listen(); with
-   * attach() call this first in your own request handler (returns
-   * false when the path is not the bootstrap path), or use
-   * bootstrapHandler() / expressAdapter(), which route it for you.
-   * Responses are no-store (private, per-user data) and gzipped
-   * above the compression threshold when the client accepts it.
-   */
-  async handleBootstrap(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
-    let pathname: string;
-    try {
-      pathname = new URL(req.url ?? "/", "http://localhost").pathname;
-    } catch {
-      return false;
-    }
-    if (pathname !== this.bootstrapPath) return false;
-
-    const cors: Record<string, string> =
-      this.bootstrapCorsOrigin === false
-        ? {}
-        : {
-            "access-control-allow-origin": this.bootstrapCorsOrigin,
-            "access-control-allow-headers": "authorization, content-type",
-            "access-control-allow-methods": "POST, OPTIONS",
-          };
-    const sendJson = (status: number, body: unknown): void => {
-      const text = JSON.stringify(body);
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-        "cache-control": "no-store",
-        vary: "authorization, accept-encoding",
-        ...cors,
-      };
-      const acceptEncoding = String(req.headers["accept-encoding"] ?? "");
-      if (
-        status === 200 &&
-        /\bgzip\b/.test(acceptEncoding) &&
-        Number.isFinite(this.compressionThresholdBytes) &&
-        Buffer.byteLength(text) >= this.compressionThresholdBytes
-      ) {
-        const gz = gzipSync(text);
-        if (gz.length < Buffer.byteLength(text)) {
-          res.writeHead(status, { ...headers, "content-encoding": "gzip" });
-          res.end(gz);
-          return;
-        }
-      }
-      res.writeHead(status, headers);
-      res.end(text);
-    };
-
-    if (req.method === "OPTIONS") {
-      res.writeHead(204, cors);
-      res.end();
-      return true;
-    }
-    if (req.method !== "POST") {
-      sendJson(405, { error: { code: "bad_request", message: "bootstrap requires POST" } });
-      return true;
-    }
-
-    const chunks: Buffer[] = [];
-    let bodyBytes = 0;
-    let tooBig = false;
-    for await (const chunk of req) {
-      const buf = chunk as Buffer;
-      bodyBytes += buf.length;
-      if (bodyBytes > this.maxBootstrapBodyBytes) {
-        tooBig = true;
-        break;
-      }
-      chunks.push(buf);
-    }
-    const raw = Buffer.concat(chunks).toString("utf8");
-    if (tooBig) {
-      sendJson(413, { error: { code: "bad_request", message: "bootstrap body too large" } });
-      return true;
-    }
-    let body: { token?: unknown; subscriptions?: unknown };
-    try {
-      body = JSON.parse(raw || "{}") as typeof body;
-    } catch {
-      sendJson(400, { error: { code: "bad_request", message: "bootstrap body must be JSON" } });
-      return true;
-    }
-    if (!Array.isArray(body.subscriptions)) {
-      sendJson(400, { error: { code: "bad_request", message: "bootstrap needs subscriptions[]" } });
-      return true;
-    }
-    const bearer = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization ?? ""))?.[1];
-    const token = bearer ?? (typeof body.token === "string" ? body.token : undefined);
-
-    let user: unknown = null;
-    if (this.authFn) {
-      try {
-        user = await this.authFn(token);
-      } catch {
-        user = null;
-      }
-      if (user === null || user === undefined || user === false) {
-        sendJson(401, { error: { code: "unauthorized", message: "invalid or missing token" } });
-        return true;
-      }
-    }
-
-    const response: BootstrapResponse = { type: "bootstrap", rev: 0, snapshots: [], errors: [] };
-    const subs = body.subscriptions as PiggybackSubscription[];
-    for (const [index, sub] of subs.entries()) {
-      if (!sub || typeof sub.id !== "string" || typeof sub.query !== "string") {
-        response.errors.push({ type: "error", code: "bad_request", message: "subscription needs string id and query" });
-        continue;
-      }
-      if (index >= this.maxSubscriptionsPerHello) {
-        response.errors.push({ type: "error", id: sub.id, code: "bad_request", message: "too many subscriptions" });
-        continue;
-      }
-      try {
-        const data = await this.evaluateLive(sub.query, sub.args ?? {}, { user, sessionId: "bootstrap" });
-        const rev = this.nextRev();
-        response.snapshots.push({ id: sub.id, query: sub.query, args: clone(sub.args ?? {}), data, rev });
-        response.rev = Math.max(response.rev, rev);
-      } catch (e) {
-        response.errors.push(this.toErrorFrame(sub.id, e));
-      }
-    }
-    sendJson(200, response);
-    return true;
-  }
-
-  /** Standalone http handler for the bootstrap endpoint (404 elsewhere). */
-  bootstrapHandler(): (req: IncomingMessage, res: ServerResponse) => void {
-    return (req, res) => {
-      void this.handleBootstrap(req, res).then((handled) => {
-        if (!handled && !res.headersSent) {
-          res.writeHead(404, { "content-type": "text/plain" });
-          res.end("not found\n");
-        }
-      });
-    };
-  }
-
-  /** Authorize + evaluate a live query; throws RestlessError. */
-  private async evaluateLive(query: string, args: unknown, ctx: HandlerContext): Promise<unknown> {
-    const handler = this.liveHandlers.get(query);
-    if (!handler) throw new RestlessError("not_found", `unknown live query "${query}"`);
-    await this.checkAuthorize(handler, ctx, args);
-    return clone((await handler.fn(clone(args ?? {}), ctx)) ?? null);
-  }
-
-  private toErrorFrame(id: string | undefined, e: unknown): ErrorFrame {
-    return e instanceof RestlessError
-      ? { type: "error", ...(id !== undefined ? { id } : {}), code: e.code, message: e.message }
-      : { type: "error", ...(id !== undefined ? { id } : {}), code: "internal", message: e instanceof Error ? e.message : "internal error" };
-  }
-
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    // Persist sessions so another node (or a restarted this node)
+    // can resume them. Stores themselves are caller-owned and are
+    // deliberately NOT closed here.
+    await this.flushStores().catch((e) => this.storeError(e, "session.flush"));
+    if (this.pubsubUnsubscribe) {
+      const unsubscribe = this.pubsubUnsubscribe;
+      this.pubsubUnsubscribe = null;
+      await unsubscribe().catch((e) => this.storeError(e, "pubsub.unsubscribe"));
+    }
     for (const session of this.sessions.values()) {
       if (session.coalesceTimer) clearTimeout(session.coalesceTimer);
-      if (session.batchTimer) clearTimeout(session.batchTimer);
       if (session.expiryTimer) clearTimeout(session.expiryTimer);
+      if (session.persistTimer) clearTimeout(session.persistTimer);
       try { session.socket?.close(1001, "server closing"); } catch { /* ignore */ }
     }
     this.sessions.clear();
-    this.sessionsByToken.clear();
     if (this.wss) {
       const wss = this.wss;
       this.wss = null;
@@ -867,9 +598,7 @@ export class RestlessServer {
     socket.on("close", () => {
       if (session && session.socket === socket) {
         session.socket = null;
-        // Queued batch frames become replay-buffer frames so a
-        // resume delivers them in seq order.
-        this.flushBatch(session);
+        this.persistSessionNow(session);
         this.scheduleExpiry(session);
       }
     });
@@ -904,26 +633,28 @@ export class RestlessServer {
       }
     }
 
-    // Resume? sessionId and/or the opaque resumeToken identify the
-    // previous session; if both are sent they must agree.
-    let existing: Session | undefined;
-    if (frame.resumeToken) existing = this.sessionsByToken.get(frame.resumeToken);
-    if (frame.sessionId) {
-      const byId = this.sessions.get(frame.sessionId);
-      if (existing && byId && existing !== byId) {
-        this.sendSocketError(socket, undefined, new RestlessError("bad_request", "sessionId and resumeToken disagree"));
-        try { socket.close(4400, "bad hello"); } catch { /* ignore */ }
-        return null;
-      }
-      existing = existing ?? byId;
-    }
+    // Resume?
     let session: Session | undefined;
     let resumed = false;
-    if (existing && typeof frame.lastSeq === "number" && frame.lastSeq <= existing.seq) {
-      const oldest = existing.buffer.length > 0 ? (existing.buffer[0] as { seq: number }).seq : existing.seq + 1;
-      if (frame.lastSeq >= oldest - 1) {
-        session = existing;
-        resumed = true;
+    if (frame.sessionId && typeof frame.lastSeq === "number") {
+      let existing = this.sessions.get(frame.sessionId);
+      if (!existing && this.stores.session) {
+        // Created on another node (or before a restart): restore
+        // seq + replay buffer + subscriptions from the shared store.
+        try {
+          const stored = await this.stores.session.get(frame.sessionId);
+          if (stored) existing = this.materializeSession(stored);
+        } catch (e) {
+          this.storeError(e, "session.get");
+        }
+      }
+      if (existing && frame.lastSeq <= existing.seq) {
+        const oldest = existing.buffer.length > 0 ? (existing.buffer[0] as { seq: number }).seq : existing.seq + 1;
+        if (frame.lastSeq >= oldest - 1) {
+          session = existing;
+          resumed = true;
+          this.sessions.set(session.id, session);
+        }
       }
     }
 
@@ -932,7 +663,6 @@ export class RestlessServer {
       // re-subscribes and gets fresh snapshots).
       session = {
         id: randomUUID(),
-        resumeToken: randomUUID(),
         user,
         seq: 0,
         buffer: [],
@@ -940,14 +670,9 @@ export class RestlessServer {
         socket: null,
         coalesceTimer: null,
         expiryTimer: null,
-        negotiated: null,
-        batchQueue: [],
-        batchBytes: 0,
-        batchTimer: null,
-        batchScheduled: false,
+        persistTimer: null,
       };
       this.sessions.set(session.id, session);
-      this.sessionsByToken.set(session.resumeToken, session);
     }
 
     if (session.expiryTimer) {
@@ -958,132 +683,141 @@ export class RestlessServer {
       try { session.socket.close(4409, "session resumed elsewhere"); } catch { /* ignore */ }
     }
     session.user = user;
-    // Flush anything queued/coalesced under the previous connection
-    // into the ring buffer first (socket not yet attached, so frames
-    // are buffered, not sent): welcome.seq covers them and replay
-    // includes them in order, before any piggyback snapshots.
-    session.socket = null;
-    this.flushBatch(session);
     if (resumed) {
+      // Flush coalesced-but-unsent diffs into the ring buffer first
+      // (socket not yet attached, so they are buffered, not sent),
+      // so welcome.seq covers them and replay includes them in order.
+      session.socket = null;
       for (const sub of session.subscriptions.values()) {
         if (sub.hasPending) this.sendDiffNow(session, sub);
       }
     }
-    session.negotiated = this.negotiate(frame.capabilities);
-
-    // Piggybacked subscriptions (issue #15): establish them during
-    // hello so their snapshots ride inside the first server frame.
-    // On a resumed session, an unchanged existing subscription
-    // needs no snapshot — replay covers it. Failures are reported
-    // per-subscription in the welcome, never failing the hello.
-    const snapshots: SnapshotFrame[] = [];
-    const subscriptionErrors: ErrorFrame[] = [];
-    const snapshottedIds = new Set<string>();
-    if (frame.subscriptions) {
-      const deduped = new Map<string, PiggybackSubscription>();
-      for (const sub of frame.subscriptions) deduped.set(sub.id, sub); // last wins
-      let index = 0;
-      for (const piggy of deduped.values()) {
-        index++;
-        if (index > this.maxSubscriptionsPerHello) {
-          subscriptionErrors.push({
-            type: "error", id: piggy.id, code: "bad_request",
-            message: "too many piggybacked subscriptions",
-          });
-          continue;
-        }
-        const current = session.subscriptions.get(piggy.id);
-        if (
-          resumed && current &&
-          current.query === piggy.query &&
-          deepEqual(current.args, piggy.args ?? {})
-        ) {
-          continue;
-        }
-        try {
-          const data = await this.evaluateLive(piggy.query, piggy.args ?? {}, {
-            user: session.user, sessionId: session.id,
-          });
-          const sub: Subscription = {
-            id: piggy.id,
-            query: piggy.query,
-            args: clone(piggy.args ?? {}),
-            latest: data,
-            hasLatest: true,
-            lastSent: clone(data),
-            hasSent: true,
-            pending: undefined,
-            hasPending: false,
-            pendingSince: 0,
-            chain: Promise.resolve(),
-          };
-          session.subscriptions.set(piggy.id, sub);
-          const snapshot: SnapshotFrame = {
-            type: "snapshot", id: piggy.id, query: piggy.query,
-            args: clone(piggy.args ?? {}), data: clone(data), seq: 0,
-          };
-          this.stamp(session, snapshot);
-          this.bufferFrame(session, snapshot);
-          snapshots.push(snapshot);
-          snapshottedIds.add(piggy.id);
-        } catch (e) {
-          subscriptionErrors.push(this.toErrorFrame(piggy.id, e));
-        }
-      }
-    }
-
     session.socket = socket;
-    const extended =
-      frame.capabilities !== undefined ||
-      frame.subscriptions !== undefined ||
-      frame.resumeToken !== undefined;
+
     const welcome: WelcomeFrame = {
       type: "welcome",
       sessionId: session.id,
       seq: session.seq,
       resumed,
-      // Old hello -> original exact welcome shape. Extended hello
-      // -> resume token, negotiated capabilities, and the piggyback
-      // snapshots/errors in this first frame.
-      ...(extended ? { resumeToken: session.resumeToken } : {}),
-      ...(session.negotiated ? { capabilities: session.negotiated } : {}),
-      ...(frame.subscriptions !== undefined ? { snapshots } : {}),
-      ...(subscriptionErrors.length > 0 ? { subscriptionErrors } : {}),
-      ...(session.negotiated && snapshots.length > 0
-        ? { rev: Math.max(...snapshots.map((snap) => snap.rev ?? 0)) }
-        : {}),
     };
-    this.sendPayload(session, welcome);
+    socket.send(JSON.stringify(welcome));
 
     if (resumed && typeof frame.lastSeq === "number") {
-      // Replay missed frames, except snapshot/diff frames for
-      // subscriptions just re-snapshotted in the welcome (their
-      // patch base no longer matches the client's replica).
-      const replay = session.buffer.filter((buffered) => {
-        if ((buffered as { seq: number }).seq <= (frame.lastSeq as number)) return false;
-        if (
-          (buffered.type === "snapshot" || buffered.type === "diff") &&
-          snapshottedIds.has(buffered.id)
-        ) return false;
-        return true;
-      });
-      // Replay stays frame-by-frame (each still compressible when
-      // large) so clients observe intermediate states in order,
-      // exactly as before batching existed.
-      for (const buffered of replay) this.sendRaw(session, buffered);
+      for (const buffered of session.buffer) {
+        if ((buffered as { seq: number }).seq > (frame.lastSeq as number)) {
+          socket.send(JSON.stringify(buffered));
+        }
+      }
     }
+    this.persistSessionNow(session);
     return session;
+  }
+
+  /** Rebuild a live Session from its stored form. Socket/timers
+   *  start empty; subscription diffs resume from `lastSent`. */
+  private materializeSession(stored: StoredSession): Session | undefined {
+    if (
+      typeof stored.id !== "string" ||
+      typeof stored.seq !== "number" ||
+      !Array.isArray(stored.buffer) ||
+      !Array.isArray(stored.subscriptions)
+    ) {
+      return undefined; // corrupt/foreign record: fall back to fresh
+    }
+    const subscriptions = new Map<string, Subscription>();
+    for (const sub of stored.subscriptions) {
+      if (!sub || typeof sub.id !== "string" || typeof sub.query !== "string") continue;
+      subscriptions.set(sub.id, {
+        id: sub.id,
+        query: sub.query,
+        args: clone(sub.args ?? {}),
+        latest: clone(sub.lastSent),
+        hasLatest: sub.hasSent === true,
+        lastSent: clone(sub.lastSent),
+        hasSent: sub.hasSent === true,
+        pending: undefined,
+        hasPending: false,
+        pendingSince: 0,
+        chain: Promise.resolve(),
+      });
+    }
+    return {
+      id: stored.id,
+      user: stored.user ?? null,
+      seq: stored.seq,
+      buffer: clone(stored.buffer),
+      subscriptions,
+      socket: null,
+      coalesceTimer: null,
+      expiryTimer: null,
+      persistTimer: null,
+    };
+  }
+
+  /* ---------------- session persistence ---------------- */
+
+  /** Debounced persist: a burst of diffs becomes one store write.
+   *  The crash window this opens is safe — a store record behind
+   *  the client's lastSeq simply fails the resume check and the
+   *  client re-subscribes for fresh snapshots. */
+  private schedulePersist(session: Session): void {
+    if (!this.stores.session || session.persistTimer) return;
+    session.persistTimer = setTimeout(() => {
+      session.persistTimer = null;
+      this.persistSessionNow(session);
+    }, 5);
+    session.persistTimer.unref?.();
+  }
+
+  private persistSessionNow(session: Session): void {
+    const store = this.stores.session;
+    if (!store) return;
+    if (session.persistTimer) {
+      clearTimeout(session.persistTimer);
+      session.persistTimer = null;
+    }
+    let record: StoredSession;
+    try {
+      record = {
+        id: session.id,
+        user: clone(session.user ?? null),
+        seq: session.seq,
+        buffer: clone(session.buffer),
+        subscriptions: [...session.subscriptions.values()].map((sub) => ({
+          id: sub.id,
+          query: sub.query,
+          args: clone(sub.args ?? {}),
+          lastSent: clone(sub.lastSent),
+          hasSent: sub.hasSent,
+        })),
+        ownerNode: this.nodeId,
+        updatedAt: Date.now(),
+      };
+    } catch (e) {
+      // e.g. a non-JSON-serialisable auth user: session stays local.
+      this.storeError(e, "session.serialize");
+      return;
+    }
+    const write = store
+      .set(record, this.sessionTtlMs)
+      .catch((e) => this.storeError(e, "session.set"));
+    this.pendingPersists.add(write);
+    void write.finally(() => this.pendingPersists.delete(write));
   }
 
   private async handleFrame(session: Session, frame: ClientFrame): Promise<void> {
     switch (frame.type) {
       case "ping": {
+        this.schedulePersist(session);
         this.sendRaw(session, { type: "pong", t: frame.t });
         return;
       }
       case "subscribe": {
+        const handler = this.liveHandlers.get(frame.query);
+        if (!handler) throw new RestlessError("not_found", `unknown live query "${frame.query}"`);
         const ctx = { user: session.user, sessionId: session.id };
-        const data = await this.evaluateLive(frame.query, frame.args ?? {}, ctx);
+        await this.checkAuthorize(handler, ctx, frame.args);
+        const data = clone((await handler.fn(clone(frame.args ?? {}), ctx)) ?? null);
         const sub: Subscription = {
           id: frame.id,
           query: frame.query,
@@ -1104,20 +838,15 @@ export class RestlessServer {
           query: frame.query,
           args: clone(frame.args ?? {}),
           data: clone(data),
-          seq: 0, // stamped at send/flush time
+          seq: ++session.seq,
         };
-        this.enqueueFrame(session, snapshot);
+        this.bufferFrame(session, snapshot);
+        this.sendRaw(session, snapshot);
         return;
       }
       case "unsubscribe": {
         session.subscriptions.delete(frame.id);
-        session.batchQueue = session.batchQueue.filter((entry) => {
-          const drop =
-            (entry.kind === "sub" && entry.id === frame.id) ||
-            (entry.kind === "frame" && entry.frame.type === "snapshot" && entry.frame.id === frame.id);
-          if (drop) session.batchBytes -= entry.bytes;
-          return !drop;
-        });
+        this.schedulePersist(session);
         return;
       }
       case "action": {
@@ -1132,10 +861,9 @@ export class RestlessServer {
         // Diffs before ack: by the time the actor's promise resolves,
         // its replica already reflects the action.
         await this.publish();
-        const ack: AckFrame = { type: "ack", id: frame.id, result: clone(result), seq: 0 };
-        // Queued after the diffs publish() enqueued, so a batch
-        // preserves diff-before-ack ordering.
-        this.enqueueFrame(session, ack);
+        const ack: AckFrame = { type: "ack", id: frame.id, result: clone(result), seq: ++session.seq };
+        this.bufferFrame(session, ack);
+        this.sendRaw(session, ack);
         return;
       }
       case "hello":
@@ -1186,6 +914,9 @@ export class RestlessServer {
     if (!idempotencyKey) return run();
 
     const scope = this.idempotencyScope(ctx, name, idempotencyKey);
+    if (this.stores.idempotency) {
+      return this.executeActionShared(scope, run);
+    }
     const existing = this.idempotency.get(scope);
     if (existing) {
       // Duplicate (settled or still in flight): original result,
@@ -1210,21 +941,60 @@ export class RestlessServer {
     }
   }
 
+  /**
+   * Cross-node idempotency: atomically claim the scope in the
+   * shared store, run once, record the result. Duplicates on any
+   * node wait for / return the original result; a failed handler
+   * releases the claim so a retry may succeed (same semantics as
+   * the built-in cache). Claim/read store failures propagate —
+   * failing closed beats running a mutation twice.
+   */
+  private async executeActionShared(
+    scope: string,
+    run: () => Promise<unknown>,
+  ): Promise<unknown> {
+    const store = this.stores.idempotency as NonNullable<RestlessStores["idempotency"]>;
+    const owner = `${this.nodeId}:${randomUUID()}`;
+    // A live owner may legitimately run for the whole pending TTL;
+    // allow that plus a full TTL of grace for its claim to expire
+    // (crashed owner) before giving up.
+    const deadline = Date.now() + this.idempotencyPendingTtlMs * 2 + this.idempotencyPollMs;
+    for (;;) {
+      if (await store.tryClaim(scope, owner, this.idempotencyPendingTtlMs)) {
+        let result: unknown;
+        try {
+          result = await run();
+        } catch (e) {
+          await store.release(scope, owner).catch((err) => this.storeError(err, "idempotency.release"));
+          throw e;
+        }
+        await store
+          .complete(scope, clone(result), this.idempotencyTtlMs)
+          .catch((err) => this.storeError(err, "idempotency.complete"));
+        return clone(result);
+      }
+      const record = await store.get(scope);
+      if (record?.state === "done") return clone(record.result);
+      if (record === null) continue; // released or expired: retry the claim
+      if (Date.now() >= deadline) {
+        throw new RestlessError(
+          "conflict",
+          "an action with this idempotency key is still in progress on another node",
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, this.idempotencyPollMs));
+    }
+  }
+
   /* ---------------- sending helpers ---------------- */
 
   private bufferFrame(session: Session, frame: ServerFrame): void {
     session.buffer.push(frame);
     while (session.buffer.length > this.resumeBufferSize) session.buffer.shift();
+    this.schedulePersist(session);
   }
 
   private sendRaw(session: Session, frame: ServerFrame): void {
-    if (
-      frame.type === "welcome" || frame.type === "snapshot" ||
-      frame.type === "diff" || frame.type === "ack" || frame.type === "batch"
-    ) {
-      this.sendPayload(session, frame);
-      return;
-    }
     const socket = session.socket;
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify(frame));
@@ -1233,38 +1003,12 @@ export class RestlessServer {
     // resume replay; error/pong are simply dropped.
   }
 
-  /**
-   * Send one data frame, zlib-compressing it into a `compressed`
-   * frame when the session negotiated compression, the payload is
-   * at/above the threshold, and the result is actually smaller.
-   */
-  private sendPayload(session: Session, frame: ServerFrame): void {
-    const socket = session.socket;
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
-    const text = JSON.stringify(frame);
-    if (
-      session.negotiated?.compression === "zlib" &&
-      Buffer.byteLength(text) >= this.compressionThresholdBytes &&
-      "seq" in frame
-    ) {
-      const compressed: CompressedFrame = {
-        type: "compressed",
-        seq: frame.seq,
-        encoding: "zlib",
-        data: encodeBase64(deflateSync(text)),
-      };
-      const compressedText = JSON.stringify(compressed);
-      if (compressedText.length < text.length) {
-        socket.send(compressedText);
-        return;
-      }
-    }
-    socket.send(text);
-  }
-
   private sendError(session: Session, id: string | undefined, e: unknown): void {
-    this.flushBatch(session); // errors must not overtake queued data
-    this.sendRaw(session, this.toErrorFrame(id, e));
+    const frame: ErrorFrame =
+      e instanceof RestlessError
+        ? { type: "error", ...(id !== undefined ? { id } : {}), code: e.code, message: e.message }
+        : { type: "error", ...(id !== undefined ? { id } : {}), code: "internal", message: e instanceof Error ? e.message : "internal error" };
+    this.sendRaw(session, frame);
   }
 
   private sendSocketError(socket: WebSocket, id: string | undefined, e: unknown): void {
@@ -1278,12 +1022,21 @@ export class RestlessServer {
   private scheduleExpiry(session: Session): void {
     if (session.expiryTimer) clearTimeout(session.expiryTimer);
     session.expiryTimer = setTimeout(() => {
-      if (!session.socket) {
-        this.sessions.delete(session.id);
-        if (this.sessionsByToken.get(session.resumeToken) === session) {
-          this.sessionsByToken.delete(session.resumeToken);
-        }
-      }
+      if (session.socket) return;
+      this.sessions.delete(session.id);
+      const store = this.stores.session;
+      if (!store) return;
+      // Only delete the shared record if this node still owns it —
+      // another node may have resumed the session in the meantime.
+      void store
+        .get(session.id)
+        .then((stored) => {
+          if (stored && (stored.ownerNode === undefined || stored.ownerNode === this.nodeId)) {
+            return store.delete(session.id);
+          }
+          return undefined;
+        })
+        .catch((e) => this.storeError(e, "session.delete"));
     }, this.sessionTtlMs);
     session.expiryTimer.unref?.();
   }
@@ -1309,23 +1062,13 @@ type Middleware = (req: IncomingMessage & { socket: { server?: HttpServer } }, r
  */
 export function expressAdapter(server: RestlessServer, path?: string): Middleware {
   let attached = false;
-  return (req, res, next) => {
-    // Bootstrap is plain HTTP, so express middleware can serve it.
-    const httpRes = res as ServerResponse | undefined;
-    if (httpRes && typeof httpRes.writeHead === "function" && typeof httpRes.end === "function") {
-      void server.handleBootstrap(req, httpRes).then(
-        (handled) => { if (!handled) next?.(); },
-        () => next?.(),
-      );
-      // Still fall through to attach logic below on first request.
-    } else {
-      next?.();
-    }
+  return (req, _res, next) => {
     const httpServer = (req.socket as { server?: HttpServer } | undefined)?.server;
     if (!attached && httpServer) {
       server.attach(httpServer, path);
       attached = true;
     }
+    next?.();
   };
 }
 

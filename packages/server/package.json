@@ -8,6 +8,14 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js"
+    },
+    "./stores": {
+      "types": "./dist/src/stores.d.ts",
+      "import": "./dist/src/stores.js"
+    },
+    "./redis": {
+      "types": "./dist/src/redis.d.ts",
+      "import": "./dist/src/redis.js"
     }
   },
   "scripts": {
@@ -20,5 +28,13 @@
   },
   "devDependencies": {
     "@types/ws": "^8.5.0"
+  },
+  "peerDependencies": {
+    "ioredis": "^5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "ioredis": {
+      "optional": true
+    }
   }
 }

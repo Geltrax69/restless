@@ -25,19 +25,6 @@ call resolves.
 
 Built in:
 
-- **Cold start** — hello may piggyback subscriptions + a resume
-  token; snapshots ride the first `welcome` frame. Optional HTTP
-  bootstrap at `POST /restless/bootstrap` (served by `listen()`;
-  with `attach()` route `server.handleBootstrap(req, res)` first)
-  returns rev-stamped snapshots a client can render while the
-  socket connects. Options: `bootstrapPath`, `bootstrapCorsOrigin`,
-  `maxBootstrapBodyBytes`, `maxSubscriptionsPerHello`.
-- **Bulk** — negotiated sessions coalesce diffs over
-  `batchWindowMs` (default 4) into one `batch` frame, zlib-compress
-  payloads at/above `compressionThresholdBytes` (default 1024), and
-  replace near-document diffs (`bulkSnapshotRatio` default 0.85)
-  with snapshots. Old clients get the original frame shapes.
-
 - **Resume** — sessions survive disconnects (default 10 min). A hello
   with `sessionId`+`lastSeq` replays missed frames from a bounded
   ring buffer (default 1000, `resumeBufferSize`); if it no longer
@@ -58,7 +45,18 @@ Built in:
   diffs), `hasLive/hasAction/liveNames/actionNames`. Authorize is
   still enforced. Handler ctx is `{ user, sessionId }`.
 
-Limits, honestly: single-process, in-memory sessions/idempotency
-(no cross-instance fan-out); every action recomputes every
-subscription (fine for small state, not a query planner); live
-handlers that throw keep their last state until the next publish.
+Multi-node (opt-in): pass shared `stores` — session, idempotency
+and pubsub interfaces in `@restless/server/stores`, in-memory
+implementations via `createMemoryStores()`, Redis via
+`createRedisStores()` in `@restless/server/redis` (ioredis is an
+optional peer, dynamically imported). Publish fan-out, cross-node
+action dedupe and cross-node session resume then work behind a
+load balancer; see `docs/multi-node.md`. Without stores, behaviour
+is the single-process original, unchanged.
+
+Limits, honestly: every action recomputes every subscription
+(fine for small state, not a query planner); live handlers that
+throw keep their last state until the next publish; app state is
+not replicated between nodes (handlers must share a database);
+the Redis adapter is unit-tested against a mocked client —
+UNVERIFIED against a live Redis.
