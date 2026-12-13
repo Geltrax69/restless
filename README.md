@@ -83,7 +83,8 @@ client renders from the CDN copy, then catches up by diff. See
 [SPEC.md](SPEC.md#edge-auto-publish--snapshot-boot-fix-4).
 
 Protocol details: [SPEC.md](SPEC.md). Design and failure modes:
-[docs/architecture.md](docs/architecture.md).
+[docs/architecture.md](docs/architecture.md). Using Restless from other
+languages (raw frames today, SDK roadmap): [docs/languages/](docs/languages/README.md).
 
 ## Benchmark
 
