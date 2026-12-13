@@ -76,7 +76,9 @@ in. React users get `useLive(client, query, args)` from `@restless/client`.
 | `@restless/cli` | `restless init / dev / doctor / inspect / replay` |
 
 Protocol details: [SPEC.md](SPEC.md). Design and failure modes:
-[docs/architecture.md](docs/architecture.md).
+[docs/architecture.md](docs/architecture.md). The 9×9 goal chart —
+centre goal, eight pillars, honest status per cell:
+[docs/MANDALA.md](docs/MANDALA.md).
 
 ## Benchmark
 
