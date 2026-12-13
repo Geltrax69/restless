@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-13T10:54:50.807Z",
+  "generatedAt": "2026-12-13T11:01:59.516Z",
   "node": "v24.22.1",
   "workload": {
     "tasks": 100,
@@ -11,21 +11,51 @@
   },
   "transports": {
     "restless": {
-      "status": "unavailable",
-      "error": "Cannot find module '/home/hatch/workspace/restless-d/packages/server/dist/src/index.js' imported from /home/hatch/workspace/restless-d/bench/restless-app.mjs",
-      "note": "Core packages not built/merged yet. Run npm install && npm run build, then npm run bench."
+      "status": "ok",
+      "main": {
+        "mutations": 60,
+        "readerPayloadBytes": 43490,
+        "bytesPerMutationPerReader": 145,
+        "updateLatencyMs": {
+          "n": 60,
+          "median": 5,
+          "p95": 15,
+          "mean": 5.5
+        }
+      },
+      "bulk": {
+        "mutations": 10,
+        "readerPayloadBytes": 543700,
+        "bytesPerMutationPerReader": 10874,
+        "updateLatencyMs": {
+          "n": 10,
+          "median": 6,
+          "p95": 8,
+          "mean": 6.3
+        }
+      },
+      "idle": {
+        "durationMs": 1500,
+        "readerPayloadBytes": 0,
+        "bytesPerSecondPerReader": 0
+      },
+      "reconnect": {
+        "recoveryMs": 290,
+        "readerBytesDuringRecovery": 820,
+        "missedMutations": 5
+      }
     },
     "rest-polling": {
       "status": "ok",
       "main": {
         "mutations": 60,
-        "readerPayloadBytes": 447468,
-        "bytesPerMutationPerReader": 1491.6,
+        "readerPayloadBytes": 362776,
+        "bytesPerMutationPerReader": 1209.3,
         "updateLatencyMs": {
           "n": 60,
-          "median": 254,
-          "p95": 492,
-          "mean": 253.3
+          "median": 260,
+          "p95": 480,
+          "mean": 252.1
         }
       },
       "bulk": {
@@ -34,15 +64,15 @@
         "bytesPerMutationPerReader": 1298.5,
         "updateLatencyMs": {
           "n": 10,
-          "median": 277,
-          "p95": 452,
-          "mean": 258.2
+          "median": 287,
+          "p95": 453,
+          "mean": 266.2
         }
       },
       "idle": {
         "durationMs": 1500,
-        "readerPayloadBytes": 168805,
-        "bytesPerSecondPerReader": 22507.3
+        "readerPayloadBytes": 194775,
+        "bytesPerSecondPerReader": 25970
       },
       "reconnect": {
         "recoveryMs": 1,
@@ -58,9 +88,9 @@
         "bytesPerMutationPerReader": 12118.1,
         "updateLatencyMs": {
           "n": 60,
-          "median": 4,
-          "p95": 53,
-          "mean": 8.7
+          "median": 3,
+          "p95": 4,
+          "mean": 2.9
         }
       },
       "bulk": {
@@ -69,9 +99,9 @@
         "bytesPerMutationPerReader": 13009,
         "updateLatencyMs": {
           "n": 10,
-          "median": 4,
-          "p95": 19,
-          "mean": 7.4
+          "median": 3,
+          "p95": 4,
+          "mean": 3
         }
       },
       "idle": {
@@ -80,7 +110,7 @@
         "bytesPerSecondPerReader": 0
       },
       "reconnect": {
-        "recoveryMs": 2,
+        "recoveryMs": 1,
         "readerBytesDuringRecovery": 13010,
         "missedMutations": 5
       }

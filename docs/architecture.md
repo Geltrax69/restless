@@ -57,8 +57,8 @@ Freshness is bounded by one round trip plus handler/recompute time.
 This is the bandwidth story: a one-field change in a 100-task board is a
 ~100-byte frame instead of a ~12 KB document (see `bench/results.json`).
 It is also the honesty boundary: when everything changes at once (bulk
-rewrite), a diff is the document plus patch overhead, and Restless loses
-to full-payload broadcast on bytes. The benchmark publishes that case.
+rewrite), the diff advantage collapses toward the full document size,
+and batched polling can win on bytes. The benchmark publishes that case.
 
 ### Sessions, seq, and resume
 

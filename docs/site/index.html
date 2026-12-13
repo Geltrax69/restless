@@ -73,11 +73,11 @@ const restless = createRestlessServer({
 });
 
 restless.live('tasks',
-  (ctx) =&gt; loadTasks(ctx.user));
+  (args, ctx) =&gt; loadTasks(ctx.user));
 restless.action('create',
-  (ctx, { title }) =&gt; createTask(ctx.user, title));
+  ({ title }, ctx) =&gt; createTask(ctx.user, title));
 restless.action('toggle',
-  (ctx, { id }) =&gt; toggleTask(ctx.user, id));
+  ({ id }, ctx) =&gt; toggleTask(ctx.user, id));
 
 await restless.listen(4731);</code></pre>
   </div>
@@ -127,17 +127,18 @@ Regenerate with <code>npm run bench</code>; full data in
 <table>
   <tr><th>Transport</th><th>Bytes / mutation / reader</th><th>Median latency</th>
       <th>Bulk bytes / mutation</th><th>Idle bytes / s / reader</th></tr>
-  <tr><td>Restless (diffs)</td><td colspan="4">pending core merge — see bench/results.json</td></tr>
-  <tr><td>REST polling (500 ms)</td><td>1,492</td><td>254 ms</td><td>1,299</td><td>22,507</td></tr>
-  <tr><td>REST + WS full payload</td><td>12,118</td><td>4 ms</td><td>13,009</td><td>0</td></tr>
+  <tr><td><strong>Restless (diffs)</strong></td><td><strong>145</strong></td><td>5 ms</td><td>10,874</td><td><strong>0</strong></td></tr>
+  <tr><td>REST polling (500 ms)</td><td>1,209</td><td>260 ms</td><td><strong>1,299</strong></td><td>25,970</td></tr>
+  <tr><td>REST + WS full payload</td><td>12,118</td><td><strong>3 ms</strong></td><td>13,009</td><td><strong>0</strong></td></tr>
 </table>
 <!-- bench-table:end -->
-<p>Where Restless loses: <strong>bulk rewrites</strong> — when most of the document
-changes, a diff is the document plus patch overhead, so full-payload broadcast
-wins on bytes. And <strong>polling batches</strong>: at high mutation rates a 500 ms
-poll amortises bytes well; it pays in staleness (254 ms median) and idle cost
-(22.5 KB/s/reader doing nothing). Diffs win when changes are small relative to
-state — most interactive apps, not all of them.</p>
+<p>Where Restless loses: <strong>bulk rewrites</strong> — when every task changes, the
+diff advantage collapses from 84× to ~1.2× vs full-payload, and polling (which
+batches) wins bulk bytes outright at 287 ms staleness. <strong>Reconnect</strong> took
+290 ms of backoff vs ~1 ms for a REST refetch — though the replay was 820 B
+against a 13 KB refetch. And diffing costs ~2 ms of latency vs blind
+full-payload broadcast. Diffs win when changes are small relative to state —
+most interactive apps, not all of them.</p>
 
 <h2>Packages</h2>
 <div class="grid">

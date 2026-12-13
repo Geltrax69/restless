@@ -42,9 +42,9 @@ const restless = createRestlessServer({
   auth: (token) => verifyToken(token),          // -> user ctx | null
 });
 
-restless.live('tasks', (ctx) => loadTasks(ctx.user));
-restless.action('create', (ctx, { title }) => createTask(ctx.user, title));
-restless.action('toggle', (ctx, { id }) => toggleTask(ctx.user, id));
+restless.live('tasks', (args, ctx) => loadTasks(ctx.user));
+restless.action('create', ({ title }, ctx) => createTask(ctx.user, title));
+restless.action('toggle', ({ id }, ctx) => toggleTask(ctx.user, id));
 
 await restless.listen(4731);                    // or .attach(httpServer, '/restless')
 ```
@@ -89,9 +89,9 @@ Full numbers in [bench/results.json](bench/results.json); regenerate with
 <!-- bench-table:start -->
 | Transport | Bytes / mutation / reader | Median update latency | Bulk bytes / mutation | Idle bytes / s / reader | Reconnect recovery |
 |---|---|---|---|---|---|
-| Restless (diffs) | _pending core merge — see results.json_ | | | | |
-| REST polling (500 ms) | 1,492 | 254 ms | 1,299 | 22,507 | ~1 ms (next poll is a full refetch) |
-| REST + WS full payload | 12,118 | 4 ms | 13,009 | 0 | ~2 ms (full snapshot) |
+| Restless (diffs) | **145** | 5 ms | 10,874 | **0** | 290 ms (820 B replayed) |
+| REST polling (500 ms) | 1,209 | 260 ms | **1,299** | 25,970 | ~1 ms (13 KB full refetch) |
+| REST + WS full payload | 12,118 | **3 ms** | 13,009 | **0** | ~1 ms (13 KB full snapshot) |
 <!-- bench-table:end -->
 
 Honest losses and caveats:
@@ -102,14 +102,23 @@ Honest losses and caveats:
   most interactive apps, but not all.
 - **Polling batches:** at 25 mutations/second, 500 ms polling amortises
   to fewer bytes per mutation than naive math suggests — it pays instead
-  in latency (median 254 ms stale) and idle cost (22.5 KB/s/reader doing
+  in latency (median 260 ms stale) and idle cost (26 KB/s/reader doing
   nothing). Poll slower and bytes drop further while staleness grows;
   that trade-off is the thing Restless removes, not a number it always
   beats.
-- **Reconnect:** REST refetch is trivially simple and, for a small
-  document, cheap. Resume replay wins when missed diffs are smaller than
-  a snapshot and loses when they are not; the server falls back to a
-  snapshot when the replay buffer no longer covers the gap.
+- **Reconnect:** Restless recovery took 290 ms — reconnect backoff, not
+  replay — vs ~1 ms for an immediate REST refetch/snapshot. The replay
+  itself was 820 B vs ~13 KB refetched. If your clients flap constantly
+  and documents are small, refetch is simpler and faster to recover;
+  resume wins on bytes when missed diffs are smaller than a snapshot,
+  and the server falls back to a snapshot when the buffer no longer
+  covers the gap.
+- **Latency vs full-payload:** diffing costs a few ms (5 vs 3 ms median
+  on loopback). Irrelevant next to WAN RTT, real if you are chasing
+  sub-5 ms local updates.
+- **App-code lines are a wash** (71 Restless / 77 polling / 69 full-WS
+  in `bench/`): the win is deleted invalidation/refetch logic in a real
+  app, not line count in a benchmark harness.
 - Loopback only: no TLS, WAN RTT, or compression. Compression would
   shrink full-payload numbers more than diff numbers. Treat this as a
   relative comparison of shapes, not a production capacity plan.

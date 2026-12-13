@@ -9,7 +9,7 @@ HTTP door open for everything that still needs one.
 
 | REST habit | Restless equivalent |
 |---|---|
-| `GET /boards/:id` (+ poll / refetch) | `live('board', (ctx, {id}) => …)` + `client.live('board', {id}, cb)` |
+| `GET /boards/:id` (+ poll / refetch) | `live('board', ({id}, ctx) => …)` + `client.live('board', {id}, cb)` |
 | `POST /boards/:id/tasks` | `action('createTask', …)` + `client.call('createTask', {…})` |
 | `PATCH /tasks/:id` | `action('updateTask', …)` — partial fields in `args` |
 | `DELETE /tasks/:id` | `action('deleteTask', …)` |
@@ -39,7 +39,7 @@ relevant actions and diffs the result instead of waiting to be asked.
 
 ```ts
 // before: app.get('/boards/:id', async (req, res) => { … res.json(board) })
-restless.live('board', async (ctx, { id }) => {
+restless.live('board', async ({ id }, ctx) => {
   return loadBoard(id, ctx.user);   // same code, returns instead of sends
 }, { authorize: (ctx, { id }) => canSeeBoard(ctx.user, id) });
 ```
@@ -51,7 +51,7 @@ response, paid once per subscription instead of once per poll.
 ### 3. Turn mutations into actions
 
 ```ts
-restless.action('createTask', async (ctx, { boardId, title }) => {
+restless.action('createTask', async ({ boardId, title }, ctx) => {
   const task = await db.tasks.create({ boardId, title, by: ctx.user.id });
   return { task };               // ack result; subscribers get a diff
 });
