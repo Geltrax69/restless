@@ -1,0 +1,1454 @@
+{
+  "description": "Language-neutral conformance vectors for the Restless wire protocol (SPEC.md). Each vector is a script of raw WebSocket steps against the reference fixture documented in conformance/README.md. The client side is raw frames only \u2014 no Restless client library is involved, so any implementation of SPEC.md can be checked by replaying these vectors against a server that provides the fixture.",
+  "fixture": {
+    "actions": {
+      "fail": "always throws a conflict error with message \"fixture failure\"",
+      "increment": "args { by?: number } (default 1): count += by, appends \"item-<count>\" to items, returns { count }"
+    },
+    "auth": {
+      "admin-token": {
+        "id": "root",
+        "role": "admin"
+      },
+      "anything else (including a missing token)": "rejected: error unauthorized, then close 4401",
+      "good-token": {
+        "id": "u1",
+        "role": "user"
+      }
+    },
+    "live": {
+      "counter": "returns { count: <number>, items: [<string>...] }, initially { count: 0, items: [] }",
+      "secret": "returns { value: 42 }; authorize: role must be admin, else error forbidden",
+      "whoami": "returns { user: <authenticated user id> }"
+    },
+    "state": "fresh fixture state per vector (count starts at 0)"
+  },
+  "name": "restless-protocol-v1",
+  "protocol": 1,
+  "vectors": [
+    {
+      "id": "handshake-plain-hello",
+      "spec": "SPEC.md: Client frames / Server frames (welcome), Versioning",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "capabilities": {
+                "$absent": true
+              },
+              "resumeToken": {
+                "$absent": true
+              },
+              "resumed": false,
+              "seq": {
+                "$gte": 0,
+                "$type": "number"
+              },
+              "sessionId": {
+                "$capture": "sessionId",
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "snapshots": {
+                "$absent": true
+              },
+              "type": "welcome"
+            }
+          }
+        }
+      ],
+      "title": "Plain hello (no capabilities) gets the original welcome shape"
+    },
+    {
+      "id": "handshake-negotiated-capabilities",
+      "spec": "SPEC.md: Transport and framing (negotiated extensions), welcome",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "capabilities": {
+                "batch": true,
+                "bulkSnapshot": true,
+                "compression": "zlib",
+                "piggyback": true
+              },
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "capabilities": {
+                "batch": true,
+                "batchWindowMs": {
+                  "$type": "number"
+                },
+                "bulkSnapshot": true,
+                "compression": "zlib",
+                "piggyback": true
+              },
+              "resumeToken": {
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "resumed": false,
+              "sessionId": {
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "type": "welcome"
+            }
+          }
+        }
+      ],
+      "title": "Hello with capabilities negotiates and returns a resumeToken"
+    },
+    {
+      "id": "auth-ok",
+      "spec": "SPEC.md: Auth and authorization",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "resumed": false,
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "whoami",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "data": {
+                "user": "u1"
+              },
+              "id": "s1",
+              "query": "whoami",
+              "seq": {
+                "$type": "number"
+              },
+              "type": "snapshot"
+            }
+          }
+        }
+      ],
+      "title": "Valid token authenticates; handler ctx carries the user"
+    },
+    {
+      "id": "auth-fail-bad-token",
+      "spec": "SPEC.md: Error codes (unauthorized), Auth and authorization",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "wrong-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "unauthorized",
+              "id": {
+                "$absent": true
+              },
+              "message": {
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "type": "error"
+            }
+          }
+        },
+        {
+          "expectClose": {
+            "code": 4401,
+            "conn": "c1"
+          }
+        }
+      ],
+      "title": "Invalid token: connection-level unauthorized error, then close 4401"
+    },
+    {
+      "id": "auth-fail-missing-token",
+      "spec": "SPEC.md: Error codes (unauthorized)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "unauthorized",
+              "type": "error"
+            }
+          }
+        },
+        {
+          "expectClose": {
+            "code": 4401,
+            "conn": "c1"
+          }
+        }
+      ],
+      "title": "Missing token on an auth-requiring server: unauthorized, then close 4401"
+    },
+    {
+      "id": "version-mismatch",
+      "spec": "SPEC.md: Versioning, Error codes (version)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 99,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "version",
+              "id": {
+                "$absent": true
+              },
+              "message": {
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "type": "error"
+            }
+          }
+        },
+        {
+          "expectClose": {
+            "code": 4406,
+            "conn": "c1"
+          }
+        }
+      ],
+      "title": "Unsupported protocol version: error code version, then close 4406"
+    },
+    {
+      "id": "frame-before-hello",
+      "spec": "SPEC.md: hello must be the first frame",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "bad_request",
+              "id": "s1",
+              "type": "error"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "resumed": false,
+              "type": "welcome"
+            }
+          }
+        }
+      ],
+      "title": "Non-hello frame first is bad_request; hello still works afterwards"
+    },
+    {
+      "id": "subscribe-snapshot",
+      "spec": "SPEC.md: snapshot, Subscriptions and recomputation",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "seq": {
+                "$capture": "welcomeSeq",
+                "$type": "number"
+              },
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "data": {
+                "count": 0,
+                "items": []
+              },
+              "id": "s1",
+              "query": "counter",
+              "seq": {
+                "$gtRef": "welcomeSeq"
+              },
+              "type": "snapshot"
+            }
+          }
+        }
+      ],
+      "title": "Subscribe returns a snapshot of the current value with a seq"
+    },
+    {
+      "id": "subscribe-unknown-query",
+      "spec": "SPEC.md: Error codes (not_found)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s9",
+              "query": "nope",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "not_found",
+              "id": "s9",
+              "type": "error"
+            }
+          }
+        }
+      ],
+      "title": "Subscribe to an unknown query: error not_found carrying the subscription id"
+    },
+    {
+      "id": "subscribe-forbidden",
+      "spec": "SPEC.md: Auth and authorization, Error codes (forbidden)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "secret",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "forbidden",
+              "id": "s1",
+              "type": "error"
+            }
+          }
+        },
+        {
+          "connect": "c2"
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "protocol": 1,
+              "token": "admin-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "secret",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "data": {
+                "value": 42
+              },
+              "id": "s1",
+              "query": "secret",
+              "type": "snapshot"
+            }
+          }
+        }
+      ],
+      "title": "Authorize rejects a non-admin subscription: error forbidden"
+    },
+    {
+      "id": "piggyback-hello-snapshot",
+      "spec": "SPEC.md: Cold-start piggyback",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "capabilities": {
+                "piggyback": true
+              },
+              "protocol": 1,
+              "subscriptions": [
+                {
+                  "args": {},
+                  "id": "s1",
+                  "query": "counter"
+                }
+              ],
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "resumeToken": {
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "resumed": false,
+              "seq": {
+                "$gteRef": "snapSeq"
+              },
+              "snapshots": {
+                "$contains": {
+                  "data": {
+                    "count": 0,
+                    "items": []
+                  },
+                  "id": "s1",
+                  "query": "counter",
+                  "seq": {
+                    "$capture": "snapSeq",
+                    "$type": "number"
+                  },
+                  "type": "snapshot"
+                },
+                "$length": 1
+              },
+              "type": "welcome"
+            }
+          }
+        }
+      ],
+      "title": "Piggybacked subscription snapshot rides inside the welcome frame"
+    },
+    {
+      "id": "diff-apply",
+      "spec": "SPEC.md: diff, Patch operations, Subscriptions and recomputation",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "data": {
+                "$capture": "snapData"
+              },
+              "id": "s1",
+              "seq": {
+                "$capture": "snapSeq",
+                "$type": "number"
+              },
+              "type": "snapshot"
+            }
+          }
+        },
+        {
+          "connect": "c2"
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "args": {
+                "by": 2
+              },
+              "id": "a1",
+              "idempotencyKey": "diff-apply-1",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "id": "a1",
+              "result": {
+                "count": 2
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "id": "s1",
+              "patch": {
+                "$capture": "patch",
+                "$nonEmpty": true,
+                "$type": "array"
+              },
+              "seq": {
+                "$gtRef": "snapSeq"
+              },
+              "type": "diff"
+            }
+          }
+        },
+        {
+          "assertPatch": {
+            "from": "$snapData",
+            "patch": "$patch",
+            "to": {
+              "count": 2,
+              "items": [
+                "item-2"
+              ]
+            }
+          }
+        }
+      ],
+      "title": "Mutation on a second connection pushes a diff; applying it to the snapshot reproduces the new value"
+    },
+    {
+      "id": "action-ack",
+      "spec": "SPEC.md: ack (clients must not assume the ack arrives last)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "data": {
+                "$capture": "snapData"
+              },
+              "id": "s1",
+              "type": "snapshot"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "action-ack-1",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expectSet": {
+            "conn": "c1",
+            "frames": [
+              {
+                "id": "a1",
+                "result": {
+                  "count": 1
+                },
+                "seq": {
+                  "$type": "number"
+                },
+                "type": "ack"
+              },
+              {
+                "id": "s1",
+                "patch": {
+                  "$capture": "patch",
+                  "$nonEmpty": true,
+                  "$type": "array"
+                },
+                "type": "diff"
+              }
+            ]
+          }
+        },
+        {
+          "assertPatch": {
+            "from": "$snapData",
+            "patch": "$patch",
+            "to": {
+              "count": 1,
+              "items": [
+                "item-1"
+              ]
+            }
+          }
+        }
+      ],
+      "title": "Action resolves with an ack carrying the handler result (diff and ack in either order)"
+    },
+    {
+      "id": "action-error",
+      "spec": "SPEC.md: error, Error codes (conflict)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "action-error-1",
+              "name": "fail",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "conflict",
+              "id": "a1",
+              "message": {
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "type": "error"
+            }
+          }
+        }
+      ],
+      "title": "Failing action rejects with an error frame carrying the action id and code"
+    },
+    {
+      "id": "action-unknown",
+      "spec": "SPEC.md: Error codes (not_found)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "action-unknown-1",
+              "name": "nope",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "not_found",
+              "id": "a1",
+              "type": "error"
+            }
+          }
+        }
+      ],
+      "title": "Unknown action name: error not_found carrying the action id"
+    },
+    {
+      "id": "duplicate-idempotent-action",
+      "spec": "SPEC.md: Idempotency",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "dup-key-1",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "id": "a1",
+              "result": {
+                "$capture": "firstResult"
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a2",
+              "idempotencyKey": "dup-key-1",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "id": "a2",
+              "result": {
+                "$ref": "firstResult"
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "data": {
+                "count": 1,
+                "items": [
+                  "item-1"
+                ]
+              },
+              "id": "s1",
+              "type": "snapshot"
+            }
+          }
+        }
+      ],
+      "title": "Same idempotencyKey twice: original result both times, handler runs once"
+    },
+    {
+      "id": "ping-pong",
+      "spec": "SPEC.md: ping/pong",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "t": 1734000000000,
+              "type": "ping"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "t": 1734000000000,
+              "type": "pong"
+            }
+          }
+        }
+      ],
+      "title": "Ping is answered with pong echoing t exactly"
+    },
+    {
+      "id": "resume-replay",
+      "spec": "SPEC.md: Resume",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "resumed": false,
+              "sessionId": {
+                "$capture": "sessionId",
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "data": {
+                "$capture": "snapData"
+              },
+              "id": "s1",
+              "seq": {
+                "$capture": "lastSeq",
+                "$type": "number"
+              },
+              "type": "snapshot"
+            }
+          }
+        },
+        {
+          "disconnect": "c1"
+        },
+        {
+          "connect": "c2"
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "resume-replay-1",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "id": "a1",
+              "result": {
+                "count": 1
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "disconnect": "c2"
+        },
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "lastSeq": "$lastSeq",
+              "protocol": 1,
+              "sessionId": "$sessionId",
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expectSet": {
+            "conn": "c1",
+            "frames": [
+              {
+                "resumed": true,
+                "seq": {
+                  "$gtRef": "lastSeq"
+                },
+                "sessionId": {
+                  "$ref": "sessionId"
+                },
+                "type": "welcome"
+              },
+              {
+                "id": "s1",
+                "patch": {
+                  "$capture": "patch",
+                  "$nonEmpty": true,
+                  "$type": "array"
+                },
+                "seq": {
+                  "$gtRef": "lastSeq"
+                },
+                "type": "diff"
+              }
+            ]
+          }
+        },
+        {
+          "assertPatch": {
+            "from": "$snapData",
+            "patch": "$patch",
+            "to": {
+              "count": 1,
+              "items": [
+                "item-1"
+              ]
+            }
+          }
+        }
+      ],
+      "title": "Disconnect, mutate, reconnect with sessionId+lastSeq: resumed welcome plus replayed diff, no fresh snapshot needed"
+    },
+    {
+      "id": "resume-unknown-session",
+      "spec": "SPEC.md: Resume (unknown/expired session)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "lastSeq": 5,
+              "protocol": 1,
+              "sessionId": "no-such-session",
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "resumed": false,
+              "sessionId": {
+                "$nonEmpty": true,
+                "$not": "no-such-session",
+                "$type": "string"
+              },
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "data": {
+                "count": 0,
+                "items": []
+              },
+              "id": "s1",
+              "type": "snapshot"
+            }
+          }
+        }
+      ],
+      "title": "Resume with an unknown sessionId: welcome resumed false with a fresh session"
+    },
+    {
+      "id": "unsubscribe-stops-diffs",
+      "spec": "SPEC.md: unsubscribe",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "id": "s1",
+              "type": "snapshot"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "id": "s1",
+              "type": "unsubscribe"
+            }
+          }
+        },
+        {
+          "connect": "c2"
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "unsubscribe-1",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "id": "a1",
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "expectNone": {
+            "conn": "c1",
+            "ms": 200
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "t": 42,
+              "type": "ping"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "t": 42,
+              "type": "pong"
+            }
+          }
+        }
+      ],
+      "title": "After unsubscribe, mutations produce no diff on that connection"
+    }
+  ]
+}

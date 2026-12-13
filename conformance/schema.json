@@ -1,0 +1,228 @@
+{
+  "$defs": {
+    "step": {
+      "anyOf": [
+        {
+          "properties": {
+            "connect": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "connect"
+          ]
+        },
+        {
+          "properties": {
+            "disconnect": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "disconnect"
+          ]
+        },
+        {
+          "properties": {
+            "send": {
+              "properties": {
+                "conn": {
+                  "type": "string"
+                },
+                "frame": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "conn",
+                "frame"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "send"
+          ]
+        },
+        {
+          "properties": {
+            "expect": {
+              "properties": {
+                "conn": {
+                  "type": "string"
+                },
+                "frame": true
+              },
+              "required": [
+                "conn",
+                "frame"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "expect"
+          ]
+        },
+        {
+          "properties": {
+            "expectSet": {
+              "properties": {
+                "conn": {
+                  "type": "string"
+                },
+                "frames": {
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "conn",
+                "frames"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "expectSet"
+          ]
+        },
+        {
+          "properties": {
+            "expectNone": {
+              "properties": {
+                "conn": {
+                  "type": "string"
+                },
+                "ms": {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "conn"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "expectNone"
+          ]
+        },
+        {
+          "properties": {
+            "expectClose": {
+              "properties": {
+                "code": {
+                  "type": "integer"
+                },
+                "conn": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "conn"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "expectClose"
+          ]
+        },
+        {
+          "properties": {
+            "assertPatch": {
+              "properties": {
+                "from": true,
+                "patch": true,
+                "to": true
+              },
+              "required": [
+                "from",
+                "patch",
+                "to"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "assertPatch"
+          ]
+        },
+        {
+          "properties": {
+            "sleepMs": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "sleepMs"
+          ]
+        }
+      ],
+      "maxProperties": 1,
+      "minProperties": 1,
+      "type": "object"
+    },
+    "vector": {
+      "properties": {
+        "id": {
+          "pattern": "^[a-z0-9][a-z0-9-]*$",
+          "type": "string"
+        },
+        "spec": {
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/step"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "steps"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://github.com/GeltraxGT/restless/blob/main/conformance/schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Language-neutral raw-frame vectors for the Restless wire protocol (SPEC.md). See conformance/README.md for semantics; this schema checks structure only.",
+  "properties": {
+    "description": {
+      "type": "string"
+    },
+    "fixture": {
+      "type": "object"
+    },
+    "name": {
+      "type": "string"
+    },
+    "protocol": {
+      "type": "integer"
+    },
+    "vectors": {
+      "items": {
+        "$ref": "#/$defs/vector"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "name",
+    "protocol",
+    "vectors"
+  ],
+  "title": "Restless conformance vector suite",
+  "type": "object"
+}
