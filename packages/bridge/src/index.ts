@@ -18,7 +18,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer, type Server } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 
 /** Context passed to query/action/webhook handlers invoked via the bridge. */
 export interface BridgeContext {
@@ -35,10 +35,62 @@ export interface BridgeContext {
  * Minimal server interface the bridge needs. The core Restless server is
  * expected to satisfy this directly or through {@link adaptServer}.
  */
+export interface RegistryEntryInfo {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+}
+
 export interface BridgeServer {
   query(name: string, args: unknown, ctx: BridgeContext): unknown | Promise<unknown>;
-  act(name: string, args: unknown, ctx: BridgeContext): unknown | Promise<unknown>;
+  act(name: string, args: unknown, ctx: BridgeContext, idempotencyKey?: string): unknown | Promise<unknown>;
   publish?(query?: string): void | Promise<void>;
+  /** Optional introspection for OpenAPI generation (@restless/server provides all three). */
+  liveNames?(): string[];
+  actionNames?(): string[];
+  registry?(): { live: RegistryEntryInfo[]; actions: RegistryEntryInfo[] };
+}
+
+export interface CorsOptions {
+  /** Allowed origins: '*' (default when cors enabled) or an explicit list. */
+  origins?: '*' | string[];
+  methods?: string[];
+  allowedHeaders?: string[];
+  exposedHeaders?: string[];
+  /** Echo the request origin (never '*') and send allow-credentials. */
+  credentials?: boolean;
+  maxAgeSec?: number;
+}
+
+export interface OpenApiOptions {
+  title?: string;
+  version?: string;
+  description?: string;
+  servers?: { url: string; description?: string }[];
+  /** Where the spec JSON is served. Default '/openapi.json' ('/docs.json' is an alias). */
+  docsPath?: string;
+  /** Set false to not serve the spec (bridge.openApiSpec() still works). */
+  enabled?: boolean;
+  /**
+   * Require a valid x-api-key for the docs routes. Default: true when
+   * apiKeys are configured (the spec lists your query/action names),
+   * false for an open bridge.
+   */
+  requireAuth?: boolean;
+  /** Explicit query/action docs; merged over registry discovery (also the
+   *  way to document an opaque BridgeServer with no introspection). */
+  queries?: (string | RegistryEntryInfo)[];
+  actions?: (string | RegistryEntryInfo)[];
+}
+
+export interface WebhookOptions {
+  /** HMAC-SHA256 secret; deliveries must send a valid signature header. */
+  secret?: string;
+  /** Signature header name. Default 'x-restless-signature'. */
+  signatureHeader?: string;
+  /** Max age (sec) for timestamped signatures `t=…,v1=…`. Default 300. */
+  toleranceSec?: number;
 }
 
 export interface ApiKeyConfig {
@@ -73,6 +125,19 @@ export interface BridgeOptions {
   /** Max remembered webhook idempotency keys (FIFO eviction). Default 1000. */
   idempotencyCacheSize?: number;
   onError?: (err: unknown, req: IncomingMessage) => void;
+  /**
+   * CORS. Off by default (no CORS headers; browsers block cross-origin
+   * reads). `true` allows any origin; pass CorsOptions to restrict.
+   * Preflight (OPTIONS + Access-Control-Request-Method) is answered
+   * before auth/rate-limiting.
+   */
+  cors?: boolean | CorsOptions;
+  /** Per-webhook HMAC secrets, alternative to onWebhook(name, fn, {secret}). */
+  webhookSecrets?: Record<string, string>;
+  /** Default webhook signature header. Default 'x-restless-signature'. */
+  webhookSignatureHeader?: string;
+  /** OpenAPI 3 generation from the live/action registry + served spec JSON. */
+  openapi?: OpenApiOptions;
 }
 
 export type WebhookHandler = (
@@ -94,13 +159,16 @@ export class BridgeError extends Error {
 const CODE_STATUS: Record<string, number> = {
   unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400,
   conflict: 409, version: 400, rate_limited: 429, payload_too_large: 413,
-  internal: 500,
+  internal: 500, method_not_allowed: 405,
 };
 
 type HandlerFn = (args: unknown, ctx: BridgeContext) => unknown | Promise<unknown>;
 type RegistryEntry = HandlerFn | {
   fn?: HandlerFn; handler?: HandlerFn;
   authorize?: (ctx: BridgeContext, args: unknown) => boolean | Promise<boolean>;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
 };
 type Registry = Map<string, RegistryEntry> | Record<string, RegistryEntry>;
 
@@ -151,8 +219,15 @@ export function adaptServer(server: unknown): BridgeServer {
   if (queryFn && actFn) {
     return {
       query: (name, args, ctx) => (s[queryFn] as Function).call(server, name, args, ctx),
-      act: (name, args, ctx) => (s[actFn] as Function).call(server, name, args, ctx),
+      act: (name, args, ctx, idempotencyKey) =>
+        (s[actFn] as Function).call(server, name, args, ctx, idempotencyKey),
       publish,
+      ...(typeof s.liveNames === 'function'
+        ? { liveNames: () => (s.liveNames as Function).call(server) as string[] } : {}),
+      ...(typeof s.actionNames === 'function'
+        ? { actionNames: () => (s.actionNames as Function).call(server) as string[] } : {}),
+      ...(typeof s.registry === 'function'
+        ? { registry: () => (s.registry as Function).call(server) } : {}),
     };
   }
 
@@ -161,10 +236,26 @@ export function adaptServer(server: unknown): BridgeServer {
   const actionReg = (s.actions ?? s.actionHandlers ??
     (typeof s.action === 'object' && s.action !== null ? s.action : undefined)) as Registry | undefined;
   if (liveReg || actionReg) {
+    const names = (reg: Registry | undefined) =>
+      reg instanceof Map ? [...reg.keys()] : Object.keys(reg ?? {});
+    const info = (reg: Registry | undefined): RegistryEntryInfo[] =>
+      names(reg).map((name) => {
+        const entry = registryLookup(reg, name);
+        if (!entry || typeof entry === 'function') return { name };
+        return {
+          name,
+          ...(entry.description !== undefined ? { description: entry.description } : {}),
+          ...(entry.inputSchema !== undefined ? { inputSchema: entry.inputSchema } : {}),
+          ...(entry.outputSchema !== undefined ? { outputSchema: entry.outputSchema } : {}),
+        };
+      });
     return {
       query: (name, args, ctx) => invokeRegistry(liveReg, 'query', name, args, ctx),
       act: (name, args, ctx) => invokeRegistry(actionReg, 'action', name, args, ctx),
       publish,
+      liveNames: () => names(liveReg),
+      actionNames: () => names(actionReg),
+      registry: () => ({ live: info(liveReg), actions: info(actionReg) }),
     };
   }
 
@@ -180,12 +271,244 @@ interface Bucket { tokens: number; updated: number }
 
 export interface Bridge {
   handler(): (req: IncomingMessage, res: ServerResponse) => void;
-  /** Register a webhook inbox handler. Handler may mutate state, then call ctx.publish(). */
-  onWebhook(name: string, handler: WebhookHandler): Bridge;
+  /** Register a webhook inbox handler. Handler may mutate state, then call ctx.publish().
+   *  Pass { secret } to require HMAC-SHA256 signed deliveries. */
+  onWebhook(name: string, handler: WebhookHandler, opts?: WebhookOptions): Bridge;
   /** Register a local action (e.g. an OpenAPI stub) served by POST /actions/:name,
    *  taking precedence over the server's action of the same name. */
-  registerAction(name: string, fn: HandlerFn): Bridge;
+  registerAction(name: string, fn: HandlerFn, meta?: Omit<RegistryEntryInfo, 'name'>): Bridge;
+  /** OpenAPI 3.0 spec generated from the live/action/webhook registry. */
+  openApiSpec(): Record<string, unknown>;
   listen(port?: number): Promise<{ port: number; server: Server; close(): Promise<void> }>;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Webhook HMAC signatures                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Sign a webhook body for the `x-restless-signature` header.
+ * Without a timestamp: `sha256=<hex hmac of body>`.
+ * With one: `t=<unix-sec>,v1=<hex hmac of "<t>.<body>">` (replay window
+ * enforced on verify). Senders outside this package can do the same
+ * with any HMAC-SHA256 implementation.
+ */
+export function signWebhookPayload(
+  secret: string,
+  body: string | Buffer,
+  timestampSec?: number,
+): string {
+  const payload = timestampSec !== undefined
+    ? `${timestampSec}.${Buffer.isBuffer(body) ? body.toString('utf8') : body}`
+    : body;
+  const hex = createHmac('sha256', secret).update(payload).digest('hex');
+  return timestampSec !== undefined ? `t=${timestampSec},v1=${hex}` : `sha256=${hex}`;
+}
+
+/** Constant-time verification of a signature header against the raw body. */
+export function verifyWebhookSignature(
+  secret: string,
+  body: string | Buffer,
+  header: string | undefined,
+  opts: { toleranceSec?: number; nowSec?: number } = {},
+): boolean {
+  if (!header || typeof header !== 'string') return false;
+  let presented: string | undefined;
+  let timestamp: number | undefined;
+  if (header.includes('=')) {
+    for (const part of header.split(',')) {
+      const eq = part.indexOf('=');
+      if (eq < 0) continue;
+      const k = part.slice(0, eq).trim();
+      const v = part.slice(eq + 1).trim();
+      if (k === 'sha256' || k === 'v1') presented = v;
+      if (k === 't') timestamp = Number(v);
+    }
+  } else {
+    presented = header.trim(); // bare hex
+  }
+  if (!presented || !/^[0-9a-fA-F]+$/.test(presented)) return false;
+  if (timestamp !== undefined) {
+    if (!Number.isFinite(timestamp)) return false;
+    const tolerance = opts.toleranceSec ?? 300;
+    const now = opts.nowSec ?? Math.floor(Date.now() / 1000);
+    if (Math.abs(now - timestamp) > tolerance) return false;
+  }
+  const payload = timestamp !== undefined
+    ? `${timestamp}.${Buffer.isBuffer(body) ? body.toString('utf8') : body}`
+    : body;
+  const expected = createHmac('sha256', secret).update(payload).digest();
+  const given = Buffer.from(presented, 'hex');
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+/* ------------------------------------------------------------------ */
+/* OpenAPI 3 generation (registry -> spec)                             */
+/* ------------------------------------------------------------------ */
+
+export interface GenerateOpenApiInput {
+  live?: RegistryEntryInfo[];
+  actions?: RegistryEntryInfo[];
+  webhooks?: { name: string; signed?: boolean }[];
+  title?: string;
+  version?: string;
+  description?: string;
+  servers?: { url: string; description?: string }[];
+  /** Include the x-api-key security scheme + per-operation security. */
+  apiKeyAuth?: boolean;
+}
+
+const ANY_OBJECT = { type: 'object', additionalProperties: true } as const;
+
+function operationId(prefix: string, name: string): string {
+  return `${prefix}_${name.replace(/[^A-Za-z0-9_]/g, '_')}`;
+}
+
+/**
+ * Generate an OpenAPI 3.0 document for the bridge routes. Schemas come
+ * from registry metadata when handlers declared them; otherwise args
+ * and data are documented honestly as arbitrary JSON objects (the
+ * bridge does no runtime schema validation).
+ */
+export function generateOpenAPI(input: GenerateOpenApiInput = {}): Record<string, unknown> {
+  const security = input.apiKeyAuth ? [{ ApiKeyAuth: [] }] : undefined;
+  const errorResponse = {
+    description: 'Error (consistent shape on every route)',
+    content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
+  };
+  const dataResponse = (entry: RegistryEntryInfo) => ({
+    description: 'OK',
+    content: {
+      'application/json': {
+        schema: {
+          type: 'object', required: ['data'],
+          properties: { data: entry.outputSchema ?? ANY_OBJECT },
+        },
+      },
+    },
+  });
+  const paths: Record<string, unknown> = {
+    '/healthz': {
+      get: {
+        operationId: 'healthz', summary: 'Liveness probe', security: [],
+        responses: {
+          200: {
+            description: 'OK',
+            content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' } } } } },
+          },
+        },
+      },
+    },
+  };
+  for (const entry of [...(input.live ?? [])].sort((a, b) => a.name.localeCompare(b.name))) {
+    paths[`/queries/${entry.name}`] = {
+      get: {
+        operationId: operationId('query', entry.name),
+        summary: entry.description ?? `Run live query "${entry.name}" once`,
+        ...(security ? { security } : {}),
+        parameters: [{
+          name: 'args', in: 'query', required: false,
+          description: 'Query args as a JSON string',
+          schema: { type: 'string' },
+          ...(entry.inputSchema ? { 'x-args-schema': entry.inputSchema } : {}),
+        }],
+        responses: { 200: dataResponse(entry), default: errorResponse },
+      },
+    };
+  }
+  for (const entry of [...(input.actions ?? [])].sort((a, b) => a.name.localeCompare(b.name))) {
+    paths[`/actions/${entry.name}`] = {
+      post: {
+        operationId: operationId('action', entry.name),
+        summary: entry.description ?? `Run action "${entry.name}"`,
+        ...(security ? { security } : {}),
+        parameters: [{
+          name: 'Idempotency-Key', in: 'header', required: false,
+          description: 'Dedupe key, forwarded to the server action',
+          schema: { type: 'string' },
+        }],
+        requestBody: {
+          required: false,
+          content: { 'application/json': { schema: entry.inputSchema ?? ANY_OBJECT } },
+        },
+        responses: { 200: dataResponse(entry), default: errorResponse },
+      },
+    };
+  }
+  for (const hook of [...(input.webhooks ?? [])].sort((a, b) => a.name.localeCompare(b.name))) {
+    paths[`/webhooks/${hook.name}`] = {
+      post: {
+        operationId: operationId('webhook', hook.name),
+        summary: `Webhook inbox "${hook.name}"${hook.signed ? ' (HMAC-SHA256 signature required)' : ''}`,
+        security: [],
+        parameters: [
+          {
+            name: 'Idempotency-Key', in: 'header', required: false,
+            description: 'Delivery dedupe key', schema: { type: 'string' },
+          },
+          ...(hook.signed ? [{
+            name: 'x-restless-signature', in: 'header', required: true,
+            description: '`sha256=<hex>` HMAC of the raw body, or `t=<unix>,v1=<hex>` over `<t>.<body>`',
+            schema: { type: 'string' },
+          }] : []),
+        ],
+        requestBody: {
+          required: false,
+          content: { 'application/json': { schema: ANY_OBJECT } },
+        },
+        responses: {
+          200: {
+            description: 'Accepted (deduped=true when this Idempotency-Key was already processed)',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ok: { type: 'boolean' }, deduped: { type: 'boolean' }, data: ANY_OBJECT,
+                  },
+                },
+              },
+            },
+          },
+          default: errorResponse,
+        },
+      },
+    };
+  }
+  return {
+    openapi: '3.0.3',
+    info: {
+      title: input.title ?? 'Restless Bridge',
+      version: input.version ?? '0.1.0',
+      description: input.description ??
+        'REST outward face of a Restless server: live queries and actions over HTTP. ' +
+        'Generated from the live/action registry; schemas are present only where handlers declared them.',
+    },
+    ...(input.servers?.length ? { servers: input.servers } : {}),
+    paths,
+    components: {
+      schemas: {
+        Error: {
+          type: 'object', required: ['error'],
+          properties: {
+            error: {
+              type: 'object', required: ['code', 'message', 'status'],
+              properties: {
+                code: { type: 'string', example: 'not_found' },
+                message: { type: 'string' },
+                status: { type: 'integer', example: 404 },
+                requestId: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+      ...(input.apiKeyAuth
+        ? { securitySchemes: { ApiKeyAuth: { type: 'apiKey', in: 'header', name: 'x-api-key' } } }
+        : {}),
+    },
+  };
 }
 
 export function createBridge(server: BridgeServer | unknown, options: BridgeOptions = {}): Bridge {
@@ -205,8 +528,8 @@ export function createBridge(server: BridgeServer | unknown, options: BridgeOpti
     return { capacity, refillPerSec, buckets: new Map<string, Bucket>() };
   })();
 
-  const webhooks = new Map<string, WebhookHandler>();
-  const localActions = new Map<string, HandlerFn>();
+  const webhooks = new Map<string, { handler: WebhookHandler; opts: WebhookOptions }>();
+  const localActions = new Map<string, { fn: HandlerFn; meta?: Omit<RegistryEntryInfo, 'name'> }>();
   const idem = new Map<string, Promise<unknown>>();
   const publish = (q?: string) => srv.publish?.(q);
 
@@ -248,18 +571,81 @@ export function createBridge(server: BridgeServer | unknown, options: BridgeOpti
     res.end(JSON.stringify(body ?? null));
   }
 
+  /**
+   * The one REST error shape, on every route and failure mode:
+   * `{ error: { code, message, status, requestId } }` (+ x-request-id
+   * header). Unknown errors are `internal`/500 with a generic message —
+   * handler internals never leak.
+   */
   function sendError(res: ServerResponse, err: unknown, req: IncomingMessage) {
-    if (err instanceof BridgeError) {
-      return send(res, err.status, { error: { code: err.code, message: err.message } });
-    }
+    const requestId = String(res.getHeader('x-request-id') ?? '');
+    const shape = (code: string, message: string, status: number) =>
+      send(res, status, { error: { code, message, status, requestId } });
+    if (err instanceof BridgeError) return shape(err.code, err.message, err.status);
     const e = err as { code?: string; status?: number; message?: string };
     if (e && typeof e.code === 'string' && e.code in CODE_STATUS) {
-      return send(res, e.status ?? CODE_STATUS[e.code], {
-        error: { code: e.code, message: e.message ?? e.code },
-      });
+      return shape(e.code, e.message ?? e.code, e.status ?? CODE_STATUS[e.code]);
     }
     options.onError?.(err, req);
-    return send(res, 500, { error: { code: 'internal', message: 'internal error' } });
+    return shape('internal', 'internal error', 500);
+  }
+
+  /* CORS: off unless configured. Returns headers to stamp on the
+     response (also errors); preflight is answered in handle(). */
+  function corsHeaders(req: IncomingMessage): Record<string, string> | null {
+    if (!options.cors) return null;
+    const cfg: CorsOptions = options.cors === true ? {} : options.cors;
+    const origin = req.headers.origin;
+    if (typeof origin !== 'string' || !origin) return {};
+    const origins = cfg.origins ?? '*';
+    const allowed = origins === '*' || origins.includes('*') || origins.includes(origin);
+    if (!allowed) return { vary: 'Origin' }; // no ACAO: browser blocks the read
+    const headers: Record<string, string> = {
+      'access-control-allow-origin':
+        cfg.credentials || origins !== '*' ? origin : '*',
+      vary: 'Origin',
+    };
+    if (cfg.credentials) headers['access-control-allow-credentials'] = 'true';
+    if (cfg.exposedHeaders?.length) {
+      headers['access-control-expose-headers'] = cfg.exposedHeaders.join(', ');
+    }
+    return headers;
+  }
+
+  function openApiSpec(): Record<string, unknown> {
+    const merge = (
+      discovered: RegistryEntryInfo[],
+      explicit: (string | RegistryEntryInfo)[] | undefined,
+    ): RegistryEntryInfo[] => {
+      const byName = new Map(discovered.map((e) => [e.name, e]));
+      for (const e of explicit ?? []) {
+        const info = typeof e === 'string' ? { name: e } : e;
+        byName.set(info.name, { ...byName.get(info.name), ...info });
+      }
+      return [...byName.values()];
+    };
+    let live: RegistryEntryInfo[] = [];
+    let actions: RegistryEntryInfo[] = [];
+    try {
+      const reg = srv.registry?.();
+      if (reg) { live = reg.live ?? []; actions = reg.actions ?? []; }
+      else {
+        live = (srv.liveNames?.() ?? []).map((name) => ({ name }));
+        actions = (srv.actionNames?.() ?? []).map((name) => ({ name }));
+      }
+    } catch { /* introspection is best-effort; explicit lists still document */ }
+    actions = merge(actions, [...localActions.entries()].map(([name, l]) => ({ name, ...l.meta })));
+    const oa = options.openapi ?? {};
+    return generateOpenAPI({
+      live: merge(live, oa.queries),
+      actions: merge(actions, oa.actions),
+      webhooks: [...webhooks.entries()].map(([name, w]) => ({
+        name,
+        signed: Boolean(w.opts.secret ?? options.webhookSecrets?.[name]),
+      })),
+      title: oa.title, version: oa.version, description: oa.description,
+      servers: oa.servers, apiKeyAuth: apiKeys.size > 0,
+    });
   }
 
   async function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -282,12 +668,51 @@ export function createBridge(server: BridgeServer | unknown, options: BridgeOpti
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
-    const url = new URL(req.url ?? '/', 'http://bridge.local');
-    const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    res.setHeader('x-request-id',
+      typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'] : randomUUID());
+    const cors = corsHeaders(req);
+    if (cors) for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
     const method = req.method ?? 'GET';
+
+    // CORS preflight: before auth/rate-limit, no body.
+    if (cors && method === 'OPTIONS' && req.headers['access-control-request-method']) {
+      const cfg: CorsOptions = typeof options.cors === 'object' ? options.cors : {};
+      if (res.getHeader('access-control-allow-origin')) {
+        res.setHeader('access-control-allow-methods',
+          (cfg.methods ?? ['GET', 'POST', 'OPTIONS']).join(', '));
+        res.setHeader('access-control-allow-headers',
+          cfg.allowedHeaders?.join(', ') ??
+          (typeof req.headers['access-control-request-headers'] === 'string'
+            ? req.headers['access-control-request-headers']
+            : 'content-type, x-api-key, idempotency-key, x-restless-signature'));
+        res.setHeader('access-control-max-age', String(cfg.maxAgeSec ?? 600));
+      }
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    let url: URL;
+    let parts: string[];
+    try {
+      url = new URL(req.url ?? '/', 'http://bridge.local');
+      parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    } catch {
+      throw new BridgeError('bad_request', 'malformed request URL', 400);
+    }
 
     if (parts.length === 1 && parts[0] === 'healthz' && method === 'GET') {
       return send(res, 200, { ok: true });
+    }
+
+    // Served OpenAPI docs JSON (generated from the registry).
+    const oa = options.openapi ?? {};
+    const docsPath = (oa.docsPath ?? '/openapi.json').replace(/\/$/, '');
+    if (oa.enabled !== false && method === 'GET' &&
+        (url.pathname === docsPath || url.pathname === '/docs.json')) {
+      const requireAuth = oa.requireAuth ?? apiKeys.size > 0;
+      if (requireAuth) authenticate(req); // any valid key; names are not public by default
+      return send(res, 200, openApiSpec());
     }
     const [kind, name] = parts;
     if (parts.length !== 2 || !['queries', 'actions', 'webhooks'].includes(kind)) {
@@ -296,7 +721,7 @@ export function createBridge(server: BridgeServer | unknown, options: BridgeOpti
     const expectedMethod = kind === 'queries' ? 'GET' : 'POST';
     if (method !== expectedMethod) {
       res.setHeader('allow', expectedMethod);
-      throw new BridgeError('bad_request', `${kind} requires ${expectedMethod}`, 405);
+      throw new BridgeError('method_not_allowed', `${kind} requires ${expectedMethod}`, 405);
     }
 
     const isWebhook = kind === 'webhooks';
@@ -317,6 +742,8 @@ export function createBridge(server: BridgeServer | unknown, options: BridgeOpti
       apiKey: auth.apiKey,
       scopes: auth.cfg?.scopes ?? ['*'],
       source: isWebhook ? 'webhook' : 'bridge',
+      sessionId: typeof req.headers['x-session-id'] === 'string'
+        ? req.headers['x-session-id'] : 'bridge',
       publish,
     };
 
@@ -337,13 +764,30 @@ export function createBridge(server: BridgeServer | unknown, options: BridgeOpti
     if (kind === 'actions') {
       const args = await readJsonBody(req);
       const local = localActions.get(name);
-      const data = local ? await local(args, ctx) : await srv.act(name, args, ctx);
+      const idemHeader = req.headers['idempotency-key'];
+      const data = local
+        ? await local.fn(args, ctx)
+        : await srv.act(name, args, ctx,
+            typeof idemHeader === 'string' && idemHeader ? idemHeader : undefined);
       return send(res, 200, { data: data ?? null });
     }
 
-    const handler = webhooks.get(name);
-    if (!handler) throw new BridgeError('not_found', `no webhook handler: ${name}`, 404);
+    const entry = webhooks.get(name);
+    if (!entry) throw new BridgeError('not_found', `no webhook handler: ${name}`, 404);
+    const handler = entry.handler;
     const buf = await readBody(req);
+    const secret = entry.opts.secret ?? options.webhookSecrets?.[name];
+    if (secret) {
+      const headerName = (entry.opts.signatureHeader ??
+        options.webhookSignatureHeader ?? 'x-restless-signature').toLowerCase();
+      const presented = req.headers[headerName];
+      const ok = verifyWebhookSignature(secret, buf,
+        typeof presented === 'string' ? presented : undefined,
+        { toleranceSec: entry.opts.toleranceSec });
+      if (!ok) {
+        throw new BridgeError('unauthorized', 'missing or invalid webhook signature', 401);
+      }
+    }
     let payload: unknown = {};
     if (buf.length > 0) {
       try { payload = JSON.parse(buf.toString('utf8')); }
@@ -391,8 +835,9 @@ export function createBridge(server: BridgeServer | unknown, options: BridgeOpti
         });
       };
     },
-    onWebhook(name, handler) { webhooks.set(name, handler); return bridge; },
-    registerAction(name, fn) { localActions.set(name, fn); return bridge; },
+    onWebhook(name, handler, opts = {}) { webhooks.set(name, { handler, opts }); return bridge; },
+    registerAction(name, fn, meta) { localActions.set(name, { fn, meta }); return bridge; },
+    openApiSpec,
     listen(port = 0) {
       const server = createServer(bridge.handler());
       return new Promise((resolve, reject) => {
