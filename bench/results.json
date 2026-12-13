@@ -1,0 +1,125 @@
+{
+  "generatedAt": "2026-12-13T11:01:59.516Z",
+  "node": "v24.22.1",
+  "workload": {
+    "tasks": 100,
+    "readers": 5,
+    "mutations": 60,
+    "bulkMutations": 10,
+    "pollIntervalMs": 500,
+    "note": "Loopback, payload bytes only (headers/framing/TLS/compression excluded). Latency = mutation start to reader 0 observing the new revision (= stale time)."
+  },
+  "transports": {
+    "restless": {
+      "status": "ok",
+      "main": {
+        "mutations": 60,
+        "readerPayloadBytes": 43490,
+        "bytesPerMutationPerReader": 145,
+        "updateLatencyMs": {
+          "n": 60,
+          "median": 5,
+          "p95": 15,
+          "mean": 5.5
+        }
+      },
+      "bulk": {
+        "mutations": 10,
+        "readerPayloadBytes": 543700,
+        "bytesPerMutationPerReader": 10874,
+        "updateLatencyMs": {
+          "n": 10,
+          "median": 6,
+          "p95": 8,
+          "mean": 6.3
+        }
+      },
+      "idle": {
+        "durationMs": 1500,
+        "readerPayloadBytes": 0,
+        "bytesPerSecondPerReader": 0
+      },
+      "reconnect": {
+        "recoveryMs": 290,
+        "readerBytesDuringRecovery": 820,
+        "missedMutations": 5
+      }
+    },
+    "rest-polling": {
+      "status": "ok",
+      "main": {
+        "mutations": 60,
+        "readerPayloadBytes": 362776,
+        "bytesPerMutationPerReader": 1209.3,
+        "updateLatencyMs": {
+          "n": 60,
+          "median": 260,
+          "p95": 480,
+          "mean": 252.1
+        }
+      },
+      "bulk": {
+        "mutations": 10,
+        "readerPayloadBytes": 64925,
+        "bytesPerMutationPerReader": 1298.5,
+        "updateLatencyMs": {
+          "n": 10,
+          "median": 287,
+          "p95": 453,
+          "mean": 266.2
+        }
+      },
+      "idle": {
+        "durationMs": 1500,
+        "readerPayloadBytes": 194775,
+        "bytesPerSecondPerReader": 25970
+      },
+      "reconnect": {
+        "recoveryMs": 1,
+        "readerBytesDuringRecovery": 12986,
+        "missedMutations": 5
+      }
+    },
+    "rest-ws-full": {
+      "status": "ok",
+      "main": {
+        "mutations": 60,
+        "readerPayloadBytes": 3635425,
+        "bytesPerMutationPerReader": 12118.1,
+        "updateLatencyMs": {
+          "n": 60,
+          "median": 3,
+          "p95": 4,
+          "mean": 2.9
+        }
+      },
+      "bulk": {
+        "mutations": 10,
+        "readerPayloadBytes": 650450,
+        "bytesPerMutationPerReader": 13009,
+        "updateLatencyMs": {
+          "n": 10,
+          "median": 3,
+          "p95": 4,
+          "mean": 3
+        }
+      },
+      "idle": {
+        "durationMs": 1500,
+        "readerPayloadBytes": 0,
+        "bytesPerSecondPerReader": 0
+      },
+      "reconnect": {
+        "recoveryMs": 1,
+        "readerBytesDuringRecovery": 13010,
+        "missedMutations": 5
+      }
+    }
+  },
+  "appCodeLines": {
+    "restless": 71,
+    "rest-polling": 77,
+    "rest-ws-full": 69,
+    "note": "Non-empty, non-comment lines of each bench implementation, transport plumbing included."
+  }
+}

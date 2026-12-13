@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Restless demo — live task board, no REST</title>
+<script type="importmap">
+{ "imports": {
+  "@restless/client": "/vendor/client/src/index.js",
+  "@restless/protocol": "/vendor/protocol/src/index.js"
+} }
+</script>
+<style>
+  :root { --ink:#17202a; --mut:#5b6b7a; --line:#d8e0e7; --bg:#f4f6f8; --card:#fff;
+          --ok:#0a7d4f; --bad:#b3261e; --warn:#9a6a00; --accent:#175ddc; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); background:var(--bg); }
+  header { padding:20px 24px 8px; max-width:1180px; margin:0 auto; }
+  h1 { font-size:26px; margin:0 0 4px; letter-spacing:-.02em; }
+  header p { color:var(--mut); margin:0 0 6px; max-width:76ch; }
+  code { background:#e8edf1; padding:1px 5px; border-radius:4px; font-size:13px; }
+  #mode { font-size:13px; color:var(--mut); }
+  main { max-width:1180px; margin:0 auto; padding:12px 24px 28px; }
+  .panels { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:820px){ .panels{grid-template-columns:1fr;} }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .panel h2 { font-size:17px; margin:0; display:flex; align-items:center; gap:10px; }
+  .pill { font-size:12px; font-weight:600; padding:2px 9px; border-radius:99px; border:1px solid var(--line); }
+  .pill.on { color:var(--ok); border-color:var(--ok); }
+  .pill.off { color:var(--bad); border-color:var(--bad); }
+  .meta { color:var(--mut); font-size:13px; margin:6px 0 10px; font-variant-numeric:tabular-nums; }
+  .queue { display:none; background:#fdf3d7; border:1px solid #e3c96a; color:#6b5200;
+           border-radius:8px; padding:8px 10px; font-size:13px; margin-bottom:10px; }
+  .queue.show { display:block; }
+  ul.tasks { list-style:none; margin:0 0 12px; padding:0; }
+  ul.tasks li { display:flex; align-items:center; gap:9px; padding:7px 2px; border-bottom:1px solid #edf1f4; }
+  ul.tasks li:last-child { border-bottom:0; }
+  ul.tasks .title { flex:1; }
+  ul.tasks li.done .title { text-decoration:line-through; color:var(--mut); }
+  ul.tasks button.del { border:0; background:none; color:var(--mut); cursor:pointer; font-size:15px; padding:2px 6px; }
+  ul.tasks button.del:hover { color:var(--bad); }
+  form.add { display:flex; gap:8px; }
+  form.add input { flex:1; padding:8px 10px; border:1px solid var(--line); border-radius:8px; font:inherit; }
+  button.act { padding:8px 14px; border-radius:8px; border:1px solid var(--accent);
+               background:var(--accent); color:#fff; font:inherit; cursor:pointer; }
+  button.kill { padding:8px 14px; border-radius:8px; border:1px solid var(--line);
+                background:#fff; font:inherit; cursor:pointer; margin-top:12px; }
+  button.kill:hover { border-color:var(--bad); color:var(--bad); }
+  button.kill.heal:hover { border-color:var(--ok); color:var(--ok); }
+  .inspector { margin-top:16px; background:#10161d; color:#d7e1ea; border-radius:10px; padding:16px; }
+  .inspector h2 { font-size:16px; margin:0 0 4px; color:#fff; }
+  .inspector p { color:#93a5b5; font-size:13px; margin:0 0 10px; }
+  .inspector button { background:#1c2733; color:#d7e1ea; border:1px solid #33465a;
+                      border-radius:7px; padding:5px 12px; cursor:pointer; font:inherit; font-size:13px; }
+  #frames { font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace; max-height:340px;
+            overflow:auto; margin-top:10px; white-space:pre-wrap; word-break:break-word; }
+  #frames .f { padding:3px 0; border-bottom:1px solid #1c2733; }
+  #frames .dir-in { color:#7fd6a8; } #frames .dir-out { color:#8ab8ff; }
+  #frames .diff { color:#ffd479; } #frames .err { color:#ff9d97; }
+  footer { max-width:1180px; margin:0 auto; padding:0 24px 30px; color:var(--mut); font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Restless demo — one live query, zero REST calls</h1>
+  <p>Both panels subscribe to the same <code>tasks</code> live query. Edit in either
+     panel (or open this page in a second tab): the server pushes a JSON <em>diff</em>,
+     never the whole board. Kill a panel, keep editing — actions queue in its offline
+     outbox — then heal it and watch the queue flush and missed frames replay.</p>
+  <p id="mode">connecting…</p>
+</header>
+<main>
+  <div class="panels" id="panels"></div>
+  <section class="inspector">
+    <h2>Frame inspector</h2>
+    <p>Raw protocol frames, newest last. <span class="dir-out">→</span> client to server,
+       <span class="dir-in">←</span> server to client. Diff patches are highlighted;
+       note how small they are next to the snapshot.</p>
+    <button id="clear" type="button">Clear</button>
+    <div id="frames" aria-live="polite"></div>
+  </section>
+</main>
+<footer>
+  Demo auth token is <code>demo</code>. State is in-memory and resets when the server
+  restarts. See <code>SPEC.md</code> for the wire protocol and
+  <code>docs/migrate-from-rest.md</code> for how an existing REST app maps onto this.
+</footer>
+
+<script type="module">
+// ---------------------------------------------------------------- inspector
+const framesEl = document.getElementById('frames');
+let frameCount = 0;
+function logFrame(panel, dir, raw) {
+  let frame; try { frame = JSON.parse(raw); } catch { return; }
+  frameCount++;
+  const div = document.createElement('div');
+  div.className = 'f';
+  const arrow = dir === 'in' ? '←' : '→';
+  let detail = '';
+  if (frame.type === 'diff') detail = ' patch=' + JSON.stringify(frame.patch);
+  else if (frame.type === 'snapshot') detail = ' data=' + JSON.stringify(frame.data).slice(0, 160) + '…';
+  else if (frame.type === 'action') detail = ` ${frame.name} ${JSON.stringify(frame.args)} key=${String(frame.idempotencyKey).slice(0, 8)}…`;
+  else if (frame.type === 'subscribe') detail = ` ${frame.query} ${JSON.stringify(frame.args ?? {})}`;
+  else if (frame.type === 'welcome') detail = ` session=${String(frame.sessionId).slice(0, 8)}… resumed=${frame.resumed}`;
+  else if (frame.type === 'ack') detail = ' result=' + JSON.stringify(frame.result).slice(0, 120);
+  else if (frame.type === 'error') detail = ` ${frame.code}: ${frame.message}`;
+  const seq = frame.seq != null ? ` seq=${frame.seq}` : '';
+  div.innerHTML = `<span class="dir-${dir}">${arrow} ${panel}</span> ` +
+    `<span class="${frame.type === 'diff' ? 'diff' : frame.type === 'error' ? 'err' : ''}">${frame.type}</span>${seq}` +
+    escapeHtml(detail) + ` <span style="color:#5f7488">(${raw.length} B)</span>`;
+  framesEl.appendChild(div);
+  while (framesEl.children.length > 220) framesEl.firstChild.remove();
+  framesEl.scrollTop = framesEl.scrollHeight;
+  if (frame.seq != null) panels[panel].lastSeq = frame.seq;
+  renderMeta(panels[panel]);
+}
+document.getElementById('clear').onclick = () => { framesEl.innerHTML = ''; };
+const escapeHtml = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// ------------------------------------------------- raw-protocol fallback
+// Used only if the built @restless/client bundle cannot be imported in the
+// browser (e.g. demo started before `npm run build`). It speaks the exact
+// frames in SPEC.md: hello/subscribe/action, snapshot+diff apply, offline
+// outbox with idempotency keys, reconnect with sessionId+lastSeq resume.
+function applyPatch(doc, patch) {
+  let root = doc;
+  for (const op of patch) {
+    if (!op.path.length) { if (op.op === 'set') root = op.value; continue; }
+    let parent = root;
+    for (const key of op.path.slice(0, -1)) parent = parent[key];
+    const last = op.path[op.path.length - 1];
+    if (op.op === 'set') parent[last] = op.value;
+    else if (op.op === 'delete') { if (Array.isArray(parent)) parent.splice(last, 1); else delete parent[last]; }
+    else if (op.op === 'splice') parent[last].splice(op.index, op.deleteCount, ...(op.items ?? []));
+  }
+  return root;
+}
+class RawClient {
+  constructor(url, { token, WebSocketImpl }) {
+    this.url = url; this.token = token; this.WS = WebSocketImpl;
+    this.subs = new Map(); this.outbox = []; this.pending = new Map();
+    this.sessionId = null; this.lastSeq = 0; this.nextId = 1; this.closed = false;
+  }
+  connect() { this.open(); return Promise.resolve(); }
+  open() {
+    const ws = new this.WS(this.url); this.ws = ws;
+    ws.addEventListener('open', () => {
+      ws.send(JSON.stringify({ type: 'hello', protocol: 1, token: this.token,
+        ...(this.sessionId ? { sessionId: this.sessionId, lastSeq: this.lastSeq } : {}) }));
+    });
+    ws.addEventListener('message', (ev) => {
+      const f = JSON.parse(ev.data);
+      if (f.seq != null) this.lastSeq = Math.max(this.lastSeq, f.seq);
+      if (f.type === 'welcome') {
+        this.sessionId = f.sessionId;
+        if (!f.resumed) for (const [id, s] of this.subs)
+          ws.send(JSON.stringify({ type: 'subscribe', id, query: s.query, args: s.args }));
+        for (const item of this.outbox.splice(0)) this.sendAction(item);
+      } else if (f.type === 'snapshot') {
+        const s = this.subs.get(f.id); if (s) { s.data = f.data; s.cb(f.data); }
+      } else if (f.type === 'diff') {
+        const s = this.subs.get(f.id);
+        if (s && s.data != null) { s.data = applyPatch(structuredClone(s.data), f.patch); s.cb(s.data); }
+      } else if (f.type === 'ack') {
+        this.pending.get(f.id)?.resolve(f.result); this.pending.delete(f.id);
+      } else if (f.type === 'error' && f.id != null) {
+        this.pending.get(f.id)?.reject(new Error(`${f.code}: ${f.message}`)); this.pending.delete(f.id);
+      }
+    });
+    ws.addEventListener('close', () => { if (!this.closed) setTimeout(() => this.open(), 600); });
+  }
+  live(query, args, cb) {
+    const id = `sub-${this.nextId++}`;
+    const sub = { query, args, cb, data: null };
+    this.subs.set(id, sub);
+    if (this.ws?.readyState === 1 && this.sessionId)
+      this.ws.send(JSON.stringify({ type: 'subscribe', id, query, args }));
+    return { unsubscribe: () => this.subs.delete(id), get: () => sub.data };
+  }
+  sendAction(item) {
+    this.pending.set(item.id, item);
+    this.ws.send(JSON.stringify({ type: 'action', id: item.id, name: item.name,
+      args: item.args, idempotencyKey: item.key }));
+  }
+  call(name, args) {
+    return new Promise((resolve, reject) => {
+      const item = { id: `act-${this.nextId++}`, name, args, resolve, reject,
+                     key: crypto.randomUUID() };
+      if (this.ws?.readyState === 1 && this.sessionId) this.sendAction(item);
+      else this.outbox.push(item);
+    });
+  }
+  close() { this.closed = true; this.ws?.close(); }
+}
+
+// ------------------------------------------------------------------- panels
+let ClientImpl = null, modeNote = '';
+try {
+  const mod = await import('@restless/client');
+  ClientImpl = mod.RestlessClient ?? mod.default;
+  if (!ClientImpl) throw new Error('no RestlessClient export');
+  modeNote = 'Using the real <code>@restless/client</code> package in the browser ' +
+             '(frames tapped via a WebSocket wrapper for the inspector).';
+} catch (err) {
+  ClientImpl = RawClient;
+  modeNote = 'Built <code>@restless/client</code> bundle not importable (' +
+             escapeHtml(String(err.message ?? err)) +
+             ') — speaking the raw SPEC.md protocol instead. Run <code>npm run build</code> and reload for the packaged client.';
+}
+document.getElementById('mode').innerHTML = modeNote;
+
+const wsUrl = `ws://${location.host}/restless`;
+const panels = {};
+
+function makePanel(name, label) {
+  const el = document.createElement('section');
+  el.className = 'panel';
+  el.innerHTML = `
+    <h2>${label} <span class="pill off">connecting</span></h2>
+    <div class="meta"></div>
+    <div class="queue"></div>
+    <ul class="tasks"></ul>
+    <form class="add"><input placeholder="New task for ${label}…" maxlength="200" aria-label="New task">
+      <button class="act" type="submit">Add</button></form>
+    <button class="kill" type="button">Kill connection</button>`;
+  document.getElementById('panels').appendChild(el);
+
+  const panel = { name, el, killed: false, sockets: new Set(), queued: 0,
+                  lastSeq: 0, data: null, connected: false };
+  panels[name] = panel;
+
+  // Tap every socket the client opens: inspector logging + kill switch.
+  // While killed, new sockets are pointed at a dead port so the client's
+  // own reconnect/backoff and offline outbox do the real work; healing
+  // simply lets the next retry reach the server (resume + flush).
+  class InspectingWS extends WebSocket {
+    constructor(url, protocols) {
+      super(panel.killed ? 'ws://127.0.0.1:9/restless' : url, protocols);
+      panel.sockets.add(this);
+      this.addEventListener('message', (ev) => logFrame(name, 'in', String(ev.data)));
+      this.addEventListener('open', () => { panel.connected = true; renderMeta(panel); });
+      this.addEventListener('close', () => {
+        panel.sockets.delete(this);
+        if (![...panel.sockets].some((s) => s.readyState === 1)) panel.connected = false;
+        renderMeta(panel);
+      });
+    }
+    send(data) { logFrame(name, 'out', String(data)); super.send(data); }
+  }
+
+  const client = new ClientImpl(wsUrl, {
+    token: 'demo',
+    WebSocketImpl: InspectingWS,
+    reconnect: { initialDelayMs: 400, maxDelayMs: 1600 },
+  });
+  panel.client = client;
+
+  const onData = (value) => {
+    const data = value?.tasks ? value : value?.data?.tasks ? value.data : value;
+    if (data?.tasks) { panel.data = data; renderTasks(panel); }
+  };
+  Promise.resolve(client.connect?.()).catch(() => {}).finally(() => {
+    panel.sub = client.live('tasks', {}, onData);
+    const initial = panel.sub?.get?.();
+    if (initial) onData(initial);
+  });
+
+  panel.call = (action, args) => {
+    if (panel.killed || !panel.connected) { panel.queued++; renderMeta(panel); }
+    const p = (client.call ?? client.doIt).call(client, action, args);
+    return Promise.resolve(p).finally(() => {
+      if (panel.queued > 0) panel.queued--;
+      renderMeta(panel);
+    });
+  };
+
+  el.querySelector('form.add').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const input = ev.target.querySelector('input');
+    const title = input.value.trim();
+    if (!title) return;
+    input.value = '';
+    panel.call('create', { title }).catch((e) => alert(e.message));
+  });
+
+  const killBtn = el.querySelector('button.kill');
+  killBtn.addEventListener('click', () => {
+    panel.killed = !panel.killed;
+    killBtn.textContent = panel.killed ? 'Heal connection' : 'Kill connection';
+    killBtn.classList.toggle('heal', panel.killed);
+    if (panel.killed) for (const s of [...panel.sockets]) { try { s.close(); } catch {} }
+    renderMeta(panel);
+  });
+
+  renderMeta(panel);
+  return panel;
+}
+
+function renderMeta(panel) {
+  if (!panel?.el) return;
+  const pill = panel.el.querySelector('.pill');
+  const on = panel.connected && !panel.killed;
+  pill.textContent = panel.killed ? 'killed (offline)' : on ? 'live' : 'reconnecting…';
+  pill.className = 'pill ' + (on ? 'on' : 'off');
+  const d = panel.data;
+  panel.el.querySelector('.meta').textContent =
+    `${d ? `${d.count} tasks · ${d.open} open` : 'waiting for snapshot'} · last seq ${panel.lastSeq}`;
+  const q = panel.el.querySelector('.queue');
+  q.classList.toggle('show', panel.queued > 0);
+  q.textContent = panel.queued > 0
+    ? `Offline outbox: ${panel.queued} action(s) queued — they will flush with their original idempotency keys on reconnect.`
+    : '';
+}
+
+function renderTasks(panel) {
+  const ul = panel.el.querySelector('ul.tasks');
+  ul.innerHTML = '';
+  for (const task of panel.data.tasks) {
+    const li = document.createElement('li');
+    if (task.done) li.className = 'done';
+    const box = document.createElement('input');
+    box.type = 'checkbox'; box.checked = task.done;
+    box.setAttribute('aria-label', `Toggle ${task.title}`);
+    box.addEventListener('change', () =>
+      panel.call('toggle', { id: task.id }).catch((e) => alert(e.message)));
+    const span = document.createElement('span');
+    span.className = 'title'; span.textContent = task.title;
+    const del = document.createElement('button');
+    del.className = 'del'; del.type = 'button'; del.textContent = '×';
+    del.title = 'Delete task';
+    del.addEventListener('click', () =>
+      panel.call('delete', { id: task.id }).catch((e) => alert(e.message)));
+    li.append(box, span, del);
+    ul.appendChild(li);
+  }
+  renderMeta(panel);
+}
+
+makePanel('A', 'Client A');
+makePanel('B', 'Client B');
+// Exposed for the screenshot/bench harness and curious consoles.
+window.__restlessDemo = { panels };
+</script>
+</body>
+</html>

@@ -1,1 +1,179 @@
-<!doctype html><title>Restless</title><h1>Restless</h1><p>Under construction.</p>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Restless — no REST, no cache, no polling</title>
+<meta name="description" content="Live state protocol: subscribe to state, server pushes diffs. Core + Edge + Blob + Bridge.">
+<style>
+  :root { --ink:#17202a; --mut:#5b6b7a; --line:#d8e0e7; --bg:#f4f6f8; --card:#fff; --accent:#175ddc; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); background:var(--bg); }
+  .wrap { max-width:980px; margin:0 auto; padding:0 24px; }
+  header { padding:56px 0 8px; }
+  h1 { font-size:44px; letter-spacing:-.03em; margin:0 0 8px; }
+  .tag { font-size:20px; color:var(--mut); margin:0 0 18px; max-width:62ch; }
+  h2 { font-size:24px; letter-spacing:-.01em; margin:40px 0 10px; }
+  p, li { max-width:72ch; }
+  code { background:#e8edf1; padding:1px 5px; border-radius:4px; font-size:14px; }
+  pre { background:#10161d; color:#d7e1ea; border-radius:10px; padding:16px; overflow:auto;
+        font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  pre code { background:none; color:inherit; padding:0; }
+  img.shot { width:100%; border:1px solid var(--line); border-radius:10px; background:var(--card); }
+  figure { margin:18px 0; }
+  figcaption { color:var(--mut); font-size:14px; margin-top:8px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:760px){ .grid{grid-template-columns:1fr;} h1{font-size:34px;} }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card h3 { margin:0 0 6px; font-size:17px; }
+  .card p { margin:0; color:var(--mut); font-size:15px; }
+  table { border-collapse:collapse; width:100%; background:var(--card); font-size:15px; }
+  th, td { border:1px solid var(--line); padding:8px 10px; text-align:left; }
+  th { background:#eef2f5; }
+  .note { background:#fdf3d7; border:1px solid #e3c96a; border-radius:10px; padding:14px 16px; }
+  footer { padding:44px 0 56px; color:var(--mut); font-size:14px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>Restless</h1>
+  <p class="tag">No REST, no cache, no polling. Subscribe to state — the server
+     pushes diffs. Live queries, actions with idempotency keys, an offline
+     outbox, and resume-after-disconnect over one WebSocket.</p>
+  <p><a href="https://github.com/GeltraxGT/restless">GitHub repo</a> ·
+     <a href="https://github.com/GeltraxGT/restless/blob/main/SPEC.md">Protocol spec</a> ·
+     <a href="https://github.com/GeltraxGT/restless/blob/main/docs/migrate-from-rest.md">Migrate from REST</a> ·
+     <a href="https://github.com/GeltraxGT/restless/blob/main/docs/architecture.md">Architecture</a></p>
+</header>
+
+<figure>
+  <img class="shot" src="assets/demo.gif" alt="Restless demo: two client panels sharing one task board, diff frames in the inspector">
+  <figcaption>The demo task board: two clients, one live query. Edits travel as
+  small JSON diffs (inspector, bottom), never as refetches. Killing a panel queues
+  its actions offline; healing flushes the outbox and replays missed frames.</figcaption>
+</figure>
+
+<p class="note"><strong>Live demo needs the server.</strong> This page is static
+(GitHub Pages), so the board above is a recording. Run it for real in five minutes:
+<code>git clone https://github.com/GeltraxGT/restless.git &amp;&amp; cd restless &amp;&amp;
+npm install &amp;&amp; npm run build &amp;&amp; npm run demo</code>, then open
+<code>http://localhost:4731</code> in two tabs.</p>
+
+<h2>The whole API, basically</h2>
+<div class="grid">
+  <div>
+    <p><strong>Server</strong> — declare state and writes:</p>
+    <pre><code>import { createRestlessServer }
+  from '@restless/server';
+
+const restless = createRestlessServer({
+  auth: (token) =&gt; verifyToken(token),
+});
+
+restless.live('tasks',
+  (args, ctx) =&gt; loadTasks(ctx.user));
+restless.action('create',
+  ({ title }, ctx) =&gt; createTask(ctx.user, title));
+restless.action('toggle',
+  ({ id }, ctx) =&gt; toggleTask(ctx.user, id));
+
+await restless.listen(4731);</code></pre>
+  </div>
+  <div>
+    <p><strong>Client</strong> — subscribe and call:</p>
+    <pre><code>import { RestlessClient }
+  from '@restless/client';
+
+const client = new RestlessClient(
+  'wss://example.com/restless', { token });
+await client.connect();
+
+client.live('tasks', {},
+  (tasks) =&gt; render(tasks)); // snapshot, then diffs
+
+await client.call('create',
+  { title: 'Ship it' });     // queues offline, deduped</code></pre>
+  </div>
+</div>
+<p>No endpoints to design, no cache to invalidate, no polling interval to tune,
+no refetch-after-mutation. Freshness is one round trip; bandwidth is the size
+of the change, not the size of the document.</p>
+
+<h2>Two panels, offline queue, inspector</h2>
+<div class="grid">
+  <figure>
+    <img class="shot" src="assets/01-board.png" alt="Demo board with two live client panels">
+    <figcaption>Both panels subscribed to <code>tasks</code>; one snapshot each, then diffs.</figcaption>
+  </figure>
+  <figure>
+    <img class="shot" src="assets/02-offline-queue.png" alt="Client A killed with actions queued in its offline outbox">
+    <figcaption>Client A killed: its actions queue visibly in the offline outbox while B keeps editing.</figcaption>
+  </figure>
+</div>
+<figure>
+  <img class="shot" src="assets/03-healed-inspector.png" alt="Client A healed, boards in sync, diff frames in the inspector">
+  <figcaption>Healed: outbox flushed with original idempotency keys, missed frames replayed
+  by sequence number, boards identical. The inspector shows every frame and its byte size.</figcaption>
+</figure>
+
+<h2>Benchmark, including the losses</h2>
+<p>Same 100-task board, 5 readers, 60 small mutations — three transports,
+implemented side by side in <code>bench/</code> (loopback, payload bytes only).
+Regenerate with <code>npm run bench</code>; full data in
+<code>bench/results.json</code>.</p>
+<!-- bench-table:start -->
+<table>
+  <tr><th>Transport</th><th>Bytes / mutation / reader</th><th>Median latency</th>
+      <th>Bulk bytes / mutation</th><th>Idle bytes / s / reader</th></tr>
+  <tr><td><strong>Restless (diffs)</strong></td><td><strong>145</strong></td><td>5 ms</td><td>10,874</td><td><strong>0</strong></td></tr>
+  <tr><td>REST polling (500 ms)</td><td>1,209</td><td>260 ms</td><td><strong>1,299</strong></td><td>25,970</td></tr>
+  <tr><td>REST + WS full payload</td><td>12,118</td><td><strong>3 ms</strong></td><td>13,009</td><td><strong>0</strong></td></tr>
+</table>
+<!-- bench-table:end -->
+<p>Where Restless loses: <strong>bulk rewrites</strong> — when every task changes, the
+diff advantage collapses from 84× to ~1.2× vs full-payload, and polling (which
+batches) wins bulk bytes outright at 287 ms staleness. <strong>Reconnect</strong> took
+290 ms of backoff vs ~1 ms for a REST refetch — though the replay was 820 B
+against a 13 KB refetch. And diffing costs ~2 ms of latency vs blind
+full-payload broadcast. Diffs win when changes are small relative to state —
+most interactive apps, not all of them.</p>
+
+<h2>Packages</h2>
+<div class="grid">
+  <div class="card"><h3>@restless/protocol + client + server</h3>
+    <p>Frames, diff/patch, live replicas, offline outbox, reconnect with resume,
+       idempotency dedupe, backpressure by coalescing. React hook included.</p></div>
+  <div class="card"><h3>@restless/edge</h3>
+    <p>Public live queries as signed, content-addressed snapshot/diff chunks for
+       CDNs — ETag, stale-while-revalidate, HMAC verification.</p></div>
+  <div class="card"><h3>@restless/blob</h3>
+    <p>Chunked resumable uploads/downloads with sha256 content addressing,
+       dedupe, and HTTP Range. Documents reference <code>blob:sha256:…</code>.</p></div>
+  <div class="card"><h3>@restless/bridge + cli</h3>
+    <p>HTTP queries/actions behind API keys and scopes, a deduped webhook inbox
+       that publishes diffs, OpenAPI import — plus <code>restless init/dev/doctor/inspect/replay</code>.</p></div>
+</div>
+
+<h2>Limits, stated plainly</h2>
+<ul>
+  <li><strong>Single process:</strong> sessions, replay buffers and the idempotency
+      cache are in-memory; no cross-instance fan-out yet.</li>
+  <li><strong>State, not events:</strong> slow clients coalesce diffs and may skip
+      intermediate values. Must-not-drop events belong in the state or a queue.</li>
+  <li><strong>Server-authoritative:</strong> no offline multi-writer merge — that is
+      a CRDT's job, and Restless does not pretend otherwise.</li>
+  <li><strong>Recompute is O(document)</strong> per affected subscription per action;
+      keep live functions cheap.</li>
+</ul>
+
+<footer>
+  Ideas borrowed with thanks: content addressing from <strong>Git</strong>, resumable
+  uploads from <strong>tus</strong>, diff/replica thinking from <strong>CRDT</strong>
+  research. All code written from scratch. MIT licensed.
+  <a href="https://github.com/GeltraxGT/restless">github.com/GeltraxGT/restless</a>
+</footer>
+</div>
+</body>
+</html>
