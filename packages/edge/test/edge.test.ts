@@ -1,0 +1,219 @@
+import assert from 'node:assert';
+import { createHash, createHmac } from 'node:crypto';
+import { createServer, type Server } from 'node:http';
+import { after, before, test } from 'node:test';
+import {
+  canonicalJSON,
+  createEdge,
+  type SignedChunk,
+} from '../src/index.js';
+
+const SECRET = 'test-secret-not-a-real-credential';
+
+test('publish is content-addressed: same content, same hash, key order irrelevant', () => {
+  const edge = createEdge({ secret: SECRET });
+  const a = edge.publish('tasks', { board: 1 }, { items: [1, 2], title: 'x' });
+  const b = edge.publish('tasks', { board: 1 }, { title: 'x', items: [1, 2] });
+  assert.equal(a.hash, b.hash);
+  assert.match(a.hash, /^[a-f0-9]{64}$/);
+  assert.equal(a.url, `/edge/${a.hash}`);
+  assert.equal(a.etag, `"${a.hash}"`);
+
+  const changed = edge.publish('tasks', { board: 1 }, { items: [1, 2, 3], title: 'x' });
+  assert.notEqual(changed.hash, a.hash);
+
+  // Hash really is sha256 of the canonical JSON of the chunk.
+  const expected = createHash('sha256')
+    .update(canonicalJSON(a.chunk))
+    .digest('hex');
+  assert.equal(a.hash, expected);
+  // Signature really is HMAC-SHA256 over the same canonical JSON.
+  const expectedSig = createHmac('sha256', SECRET)
+    .update(canonicalJSON(a.chunk))
+    .digest('hex');
+  assert.equal(a.signature, expectedSig);
+});
+
+test('canonicalJSON sorts nested keys and rejects non-JSON values', () => {
+  assert.equal(
+    canonicalJSON({ b: { d: 1, c: [true, null] }, a: 'x' }),
+    '{"a":"x","b":{"c":[true,null],"d":1}}',
+  );
+  assert.throws(() => canonicalJSON({ a: undefined }), TypeError);
+  assert.throws(() => canonicalJSON({ a: () => 1 }), TypeError);
+  assert.throws(() => canonicalJSON(Number.NaN), TypeError);
+  assert.throws(() => canonicalJSON({ when: new Date(0) }), TypeError);
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  assert.throws(() => canonicalJSON(circular), TypeError);
+});
+
+test('verify accepts a genuine chunk and rejects every tampering', () => {
+  const edge = createEdge({ secret: SECRET });
+  const { signed } = edge.publish('tasks', {}, { count: 3 });
+  assert.equal(edge.verify(signed), true);
+  assert.equal(edge.verify(signed.chunk, signed.signature), true);
+
+  const tamperedData: SignedChunk = structuredClone(signed);
+  (tamperedData.chunk as { data: { count: number } }).data.count = 999;
+  assert.equal(edge.verify(tamperedData), false, 'tampered data');
+
+  const tamperedHash: SignedChunk = {
+    ...signed,
+    hash: '0'.repeat(64),
+  };
+  assert.equal(edge.verify(tamperedHash), false, 'tampered hash');
+
+  const tamperedSig: SignedChunk = {
+    ...signed,
+    signature: 'f'.repeat(64),
+  };
+  assert.equal(edge.verify(tamperedSig), false, 'tampered signature');
+
+  const other = createEdge({ secret: 'a-different-secret' });
+  assert.equal(other.verify(signed), false, 'wrong secret');
+
+  assert.equal(edge.verify(null as unknown as SignedChunk), false);
+  assert.equal(edge.verify({} as SignedChunk), false);
+});
+
+test('publishDiff carries base + patch and verifies; bad base rejected', () => {
+  const edge = createEdge({ secret: SECRET });
+  const snap = edge.publish('tasks', {}, { items: ['a'] });
+  const diff = edge.publishDiff({
+    query: 'tasks',
+    args: {},
+    base: snap.hash,
+    patch: [{ op: 'splice', path: ['items'], index: 1, deleteCount: 0, items: ['b'] }],
+  });
+  assert.equal(diff.chunk.kind, 'diff');
+  assert.equal(edge.verify(diff.signed), true);
+  assert.notEqual(diff.hash, snap.hash);
+
+  // Positional form agrees with the object form.
+  const diff2 = edge.publishDiff('tasks', {}, snap.hash, [
+    { op: 'splice', path: ['items'], index: 1, deleteCount: 0, items: ['b'] },
+  ]);
+  assert.equal(diff2.hash, diff.hash);
+
+  assert.throws(
+    () => edge.publishDiff({ query: 'tasks', args: {}, base: 'nope', patch: [] }),
+    TypeError,
+  );
+});
+
+test('createEdge requires a secret; custom store is honoured', () => {
+  assert.throws(() => createEdge({ secret: '' }), TypeError);
+  assert.throws(
+    () => createEdge({} as { secret: string }),
+    TypeError,
+  );
+  const store = new Map<string, SignedChunk>();
+  const edge = createEdge({ secret: SECRET, store });
+  const { hash } = edge.publish('q', null, [1]);
+  assert.equal(store.has(hash), true);
+  assert.equal(edge.has(hash), true);
+  assert.equal(edge.get(hash)?.chunk.kind, 'snapshot');
+  assert.equal(edge.has('../../etc/passwd'), false);
+  assert.equal(edge.get('not-a-hash'), undefined);
+});
+
+test('version distinguishes generations of identical data', () => {
+  const edge = createEdge({ secret: SECRET });
+  const v1 = edge.publish('q', {}, { n: 1 }, { version: 1 });
+  const v2 = edge.publish('q', {}, { n: 1 }, { version: 2 });
+  assert.notEqual(v1.hash, v2.hash);
+});
+
+// --- HTTP handler against a real server ---
+
+let server: Server;
+let base: string;
+let publishedHash: string;
+const httpEdge = createEdge({ secret: SECRET });
+
+before(async () => {
+  publishedHash = httpEdge.publish('tasks', { board: 7 }, { items: ['a', 'b'] }).hash;
+  server = createServer(httpEdge.handler());
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  base = `http://127.0.0.1:${address.port}`;
+});
+
+after(() => server.close());
+
+test('handler serves chunk with ETag + SWR Cache-Control, body verifies', async () => {
+  const res = await fetch(`${base}/edge/${publishedHash}`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('etag'), `"${publishedHash}"`);
+  const cacheControl = res.headers.get('cache-control') ?? '';
+  assert.match(cacheControl, /public/);
+  assert.match(cacheControl, /max-age=\d+/);
+  assert.match(cacheControl, /stale-while-revalidate=\d+/);
+  const body = (await res.json()) as SignedChunk;
+  assert.equal(body.hash, publishedHash);
+  assert.equal(httpEdge.verify(body), true);
+});
+
+test('handler answers 304 on If-None-Match (strong, weak, list, star)', async () => {
+  for (const header of [
+    `"${publishedHash}"`,
+    `W/"${publishedHash}"`,
+    `"${'0'.repeat(64)}", "${publishedHash}"`,
+    '*',
+  ]) {
+    const res = await fetch(`${base}/edge/${publishedHash}`, {
+      headers: { 'If-None-Match': header },
+    });
+    assert.equal(res.status, 304, header);
+    assert.equal(res.headers.get('etag'), `"${publishedHash}"`);
+    assert.match(res.headers.get('cache-control') ?? '', /stale-while-revalidate/);
+    assert.equal(await res.text(), '');
+  }
+  const miss = await fetch(`${base}/edge/${publishedHash}`, {
+    headers: { 'If-None-Match': `"${'0'.repeat(64)}"` },
+  });
+  assert.equal(miss.status, 200);
+  await miss.text();
+});
+
+test('handler: HEAD, 404 unknown hash, 404 bad path, 405 write attempt', async () => {
+  const head = await fetch(`${base}/edge/${publishedHash}`, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('etag'), `"${publishedHash}"`);
+  assert.equal(await head.text(), '');
+
+  const unknown = await fetch(`${base}/edge/${'a'.repeat(64)}`);
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.headers.get('cache-control'), 'no-store');
+  await unknown.text();
+
+  const badPath = await fetch(`${base}/edge/not-a-hash`);
+  assert.equal(badPath.status, 404);
+  await badPath.text();
+
+  const post = await fetch(`${base}/edge/${publishedHash}`, { method: 'POST' });
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get('allow'), 'GET, HEAD');
+  await post.text();
+});
+
+test('handler honours custom maxAge / staleWhileRevalidate', async () => {
+  const edge = createEdge({ secret: SECRET, maxAge: 60, staleWhileRevalidate: 30 });
+  const { hash } = edge.publish('q', {}, 1);
+  const srv = createServer(edge.handler());
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = srv.address();
+    assert.ok(address && typeof address === 'object');
+    const res = await fetch(`http://127.0.0.1:${address.port}/edge/${hash}`);
+    assert.equal(
+      res.headers.get('cache-control'),
+      'public, max-age=60, stale-while-revalidate=30',
+    );
+    await res.text();
+  } finally {
+    srv.close();
+  }
+});
