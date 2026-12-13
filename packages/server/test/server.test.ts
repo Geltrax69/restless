@@ -573,3 +573,112 @@ test("fix4: edge hook failure does not break actions; publishEdge surfaces it", 
     await server.close();
   }
 });
+test("debug endpoint off by default; on: index/query/action/frames, token gate, warning", async () => {
+  // Off: plain 404, no frame recording.
+  {
+    const { server } = taskServer();
+    await withServer(server, async (_url, port) => {
+      const res = await fetch(`http://127.0.0.1:${port}/__restless/debug`);
+      assert.strictEqual(res.status, 404);
+      assert.deepStrictEqual(server.frameLog(), []);
+    });
+  }
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...a: unknown[]) => { warnings.push(a.join(" ")); };
+  let server: RestlessServer;
+  try {
+    ({ server } = taskServer({
+      auth: (token) => (token === "sekret" ? { id: "u1" } : null),
+      debug: { token: "dbg-token", user: { id: "debug-user" } },
+    }));
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.ok(warnings.some((w) => /DEBUG ENDPOINT ENABLED/.test(w) && /NEVER enable/.test(w)),
+    "loud warning on enable");
+  server.live("meta", () => ({ ok: true }), {
+    description: "Server meta",
+    outputSchema: { type: "object" },
+  });
+  assert.deepStrictEqual(server.registry().live.find((e) => e.name === "meta"), {
+    name: "meta", description: "Server meta", outputSchema: { type: "object" },
+  });
+
+  await withServer(server, async (url, port) => {
+    const base = `http://127.0.0.1:${port}/__restless/debug`;
+    const auth = { "x-restless-debug-token": "dbg-token" };
+
+    assert.strictEqual((await fetch(base)).status, 401, "token required");
+    assert.strictEqual((await fetch(base, { headers: { "x-restless-debug-token": "nope" } })).status, 401);
+
+    const index = await (await fetch(base, { headers: auth })).json();
+    assert.strictEqual(index.debug, true);
+    assert.deepStrictEqual(index.live.map((e: any) => e.name), ["tasks", "meta"]);
+    assert.deepStrictEqual(index.actions.map((e: any) => e.name), ["createTask"]);
+
+    // Action over HTTP, then query sees it.
+    let res = await fetch(`${base}/actions/createTask`, {
+      method: "POST", headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ args: { title: "via debug" } }),
+    });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual((await res.json()).data.title, "via debug");
+
+    res = await fetch(`${base}/queries/tasks`, { headers: auth });
+    assert.strictEqual((await res.json()).data.length, 1);
+
+    // Errors use the consistent shape.
+    res = await fetch(`${base}/queries/nope`, { headers: auth });
+    assert.strictEqual(res.status, 404);
+    const err = await res.json();
+    assert.deepStrictEqual(
+      { code: err.error.code, status: err.error.status },
+      { code: "not_found", status: 404 });
+    res = await fetch(`${base}/queries/tasks`, { method: "POST", headers: auth });
+    assert.strictEqual(res.status, 405);
+    assert.strictEqual((await res.json()).error.code, "method_not_allowed");
+
+    // Frame log: WS session recorded both ways, hello token redacted,
+    // JSONL export parseable line by line.
+    const raw = new Raw(url);
+    await raw.open();
+    await raw.hello({ token: "sekret" });
+    raw.send({ type: "subscribe", id: "s1", query: "tasks", args: {} });
+    await raw.waitFor((f) => f.type === "snapshot");
+    raw.close();
+
+    const log = server.frameLog();
+    assert.ok(log.some((e) => e.dir === "in" && e.frame.type === "hello"));
+    assert.ok(log.some((e) => e.dir === "out" && e.frame.type === "snapshot"));
+    assert.ok(!JSON.stringify(log).includes("sekret"), "token never recorded");
+
+    res = await fetch(`${base}/frames`, { headers: auth });
+    assert.strictEqual(res.status, 200);
+    assert.match(res.headers.get("content-type")!, /ndjson/);
+    const lines = (await res.text()).trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(lines.length >= 4);
+    assert.ok(lines.every((l: any) => l.frame && (l.dir === "in" || l.dir === "out")));
+    assert.strictEqual(server.exportFrameLog().trim().split("\n").length, lines.length);
+  });
+});
+
+test("frameLog option records without debug endpoint, bounded", async () => {
+  const { server } = taskServer({ frameLog: 3 });
+  await withServer(server, async (url, port) => {
+    assert.strictEqual((await fetch(`http://127.0.0.1:${port}/__restless/debug`)).status, 404);
+    const raw = new Raw(url);
+    await raw.open();
+    await raw.hello();
+    raw.send({ type: "subscribe", id: "s1", query: "tasks", args: {} });
+    await raw.waitFor((f) => f.type === "snapshot");
+    raw.send({ type: "ping", t: 1 });
+    await raw.waitFor((f) => f.type === "pong");
+    raw.close();
+    assert.strictEqual(server.frameLog().length, 3, "ring capacity enforced");
+    server.clearFrameLog();
+    assert.deepStrictEqual(server.frameLog(), []);
+    assert.strictEqual(server.exportFrameLog(), "");
+  });
+});

@@ -379,13 +379,26 @@ content hash plus TLS.
 - **`@restless/bridge`** — an HTTP façade for things that cannot speak
   the protocol: `GET /queries/:name`, `POST /actions/:name` behind API
   keys with scopes and a token-bucket rate limit; a webhook inbox
-  (`POST /webhooks/:name`, `Idempotency-Key` dedupe) whose handlers mutate
-  state and `publish()` diffs to live clients; and a minimal
-  `importOpenAPI` that turns described upstream endpoints into action
-  stubs via explicit mapping.
-- **`@restless/cli`** — `restless init|dev|doctor|inspect|replay`:
-  scaffold an app, run it, check the environment, pretty-print JSONL
-  frame logs, and replay recorded client frames at a server.
+  (`POST /webhooks/:name`, `Idempotency-Key` dedupe, optional
+  HMAC-SHA256 signature verification — `sha256=<hex>` over the raw body
+  or timestamped `t=…,v1=…`) whose handlers mutate state and
+  `publish()` diffs to live clients; OpenAPI 3 generation from the
+  live/action registry (`server.registry()`, handler
+  `description`/`inputSchema`/`outputSchema` when declared), served as
+  JSON at `GET /openapi.json` (key required when API keys are
+  configured); configurable CORS (off by default); one REST error shape
+  on every route, `{error:{code,message,status,requestId}}`; and a
+  minimal `importOpenAPI` that turns described upstream endpoints into
+  action stubs via explicit mapping.
+- **`@restless/cli`** — `restless init|dev|doctor|inspect|replay` plus
+  `query|action|tail`, curl for a running server: one-shot live query /
+  action and a subscribing tail with pretty diffs
+  (`~ tasks[0].done = true`), over the wire protocol by default or
+  HTTP against the bridge / dev debug endpoint. `--log` exports frames
+  as JSONL (`{ts,dir,frame}`, hello tokens redacted) for
+  `inspect`/`replay --token …`. The server's HTTP debug endpoint
+  (`/__restless/debug`: index, query, action, frame-log export) is
+  **off by default**, warns loudly when enabled, and is dev-only.
 
 ## Versioning
 

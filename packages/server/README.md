@@ -55,8 +55,20 @@ Built in:
   (1013) and the session retained for resume. No unbounded queues.
 - **Programmatic access** (for bridges): `server.query(name, args, ctx)`,
   `server.runAction(name, args, ctx, idempotencyKey?)` (publishes
-  diffs), `hasLive/hasAction/liveNames/actionNames`. Authorize is
-  still enforced. Handler ctx is `{ user, sessionId }`.
+  diffs), `hasLive/hasAction/liveNames/actionNames`, and
+  `registry()` (names + optional handler
+  `description`/`inputSchema`/`outputSchema`, for bridge OpenAPI
+  generation). Authorize is still enforced. Handler ctx is
+  `{ user, sessionId }`.
+- **Dev debug endpoint (off by default)** — `debug: true | { token?, user?, path? }`
+  mounts `/__restless/debug` in `listen()` (with `attach()`, mount
+  `server.debugHandler()` yourself): index of live/actions, HTTP
+  query/action, and frame-log export (`GET …/frames`, JSONL).
+  Enabling it logs a loud warning; never enable it in production.
+  Frame recording (bounded ring, hello tokens redacted) is on with
+  `debug`, or alone via `frameLog: true | capacity`;
+  `frameLog()` / `exportFrameLog()` / `clearFrameLog()` read it.
+  Pairs with `restless query|action|tail|inspect|replay`.
 
 Multi-node (opt-in): pass shared `stores` — session, idempotency
 and pubsub interfaces in `@restless/server/stores`, in-memory
