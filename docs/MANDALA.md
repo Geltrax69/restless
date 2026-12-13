@@ -14,9 +14,9 @@ what is done, what is in progress, and what is still roadmap.
 
 | | | |
 |---|---|---|
-| **Core** 🔧 | **Client** ✅ | **Server** 🔧 |
-| **Edge** 🔧 | **🎯 Restless replaces REST + cache + polling** | **Blob** ✅ |
-| **Bridge** 🔧 | **Trust** 🔧 | **Adoption** 🔧 |
+| **Core** ✅ | **Client** ✅ | **Server** ✅ |
+| **Edge** ✅ | **🎯 Restless replaces REST + cache + polling** | **Blob** ✅ |
+| **Bridge** ✅ | **Trust** ✅ | **Adoption** 🔧 |
 
 The goal is not "a nicer WebSocket library". The goal is deleting three
 things from every app we build: REST endpoints for our own frontend,
@@ -24,18 +24,22 @@ the client cache and its invalidation bugs, and polling. The eight
 pillars are what that goal stands on. If a pillar is weak, the centre
 falls — so each pillar gets its own 3×3 below.
 
-## 1. Core — the protocol itself 🔧
+## 1. Core — the protocol itself ✅
 
 | | | |
 |---|---|---|
 | ✅ JSON frames over WebSocket, debuggable | ✅ Snapshot then diffs, sequence numbers | ✅ Own diff/applyPatch, pure + tested |
 | ✅ Typed errors, frame validators | **CORE** | ✅ Idempotency keys on every action |
-| 🔧 Cold start: piggyback auth+subscribe in hello | 🔧 Bulk rewrites: coalescing + compressed snapshot | 🗺 Binary frame option + compression negotiation |
+| ✅ Cold start: piggyback hello + HTTP bootstrap — first-visible 632 ms on 2G (was 2,977; polling 2,299), 206 ms 3G, 103 ms slow-4G | ✅ Bulk rewrites: coalescing + compression + snapshot substitution — 10,874 → 990 B/mutation/reader (polling 1,300); 50-action burst = 2 emits | 🗺 Binary frame option + compression negotiation |
 
 Why it matters: the wire format is the contract everything else signs.
 JSON first because debuggability beats bytes until a benchmark proves
-otherwise; the bulk and cold-start fixes are in the current fix
-programme, measured before/after.
+otherwise; the bulk and cold-start fixes landed in the fix programme
+(issues #15–#20), measured before/after in
+[bench/fixes-results.json](../bench/fixes-results.json). Honest
+remnant: piggyback alone still loses slow-4G cold start to one
+polling GET — the parallel HTTP bootstrap is what wins every profile,
+at ~1.8× piggyback's wire bytes.
 
 ## 2. Client — frontend deletes code ✅
 
@@ -43,34 +47,41 @@ programme, measured before/after.
 |---|---|---|
 | ✅ `live()` local replica, always current | ✅ React `useLive` hook | ✅ Offline outbox, survives reload |
 | ✅ Reconnect + resume replay | **CLIENT** | ✅ Optimistic updates with rollback |
-| 🗺 Presence/awareness primitives | 🗺 Framework adapters beyond React | 🔧 Boot from Edge snapshot + diff catchup |
+| 🗺 Presence/awareness primitives | 🗺 Framework adapters beyond React | ✅ Boot from Edge snapshot + diff catchup by publisher seq (`bootSeq` in welcome frame) |
 
 Why it matters: adoption is won in the frontend. The pitch is deleted
 code — no fetch, no cache, no invalidation, no polling timers.
 
-## 3. Server — truth lives here 🔧
+## 3. Server — truth lives here ✅
 
 | | | |
 |---|---|---|
 | ✅ `live()` / `action()` registry | ✅ Auth hook + per-handler authorize | ✅ Backpressure diff coalescing |
 | ✅ Resume ring buffer | **SERVER** | ✅ Express/Fastify adapters |
-| 🔧 Multi-node: pub/sub fan-out across instances | 🔧 Externalised session/idempotency store | 🗺 Per-subscription recompute scheduling |
+| ✅ Multi-node: pub/sub fan-out — action→visible on other node 7 ms median/p95 (shared in-memory stores) | ✅ Externalised session/idempotency/pubsub stores + Redis adapter — **live Redis UNVERIFIED** (adapter mock-tested only) | 🗺 Per-subscription recompute scheduling |
 
-Why it matters: single-process is the honest v1 limit. Multi-node is
-the difference between "demo" and "deploy it behind a load balancer",
-so it is in the fix programme, not wished away.
+Why it matters: multi-node was the difference between "demo" and
+"deploy it behind a load balancer". Pluggable stores now fan publish
+notices across nodes, dedupe idempotency keys across nodes (handler
+ran once for the same key on both nodes) and resume sessions across
+nodes. Live Redis remains UNVERIFIED until run against a real server;
+edge publisher seq and server `rev` are still per-node clocks.
 
-## 4. Edge — public content, CDN-fast 🔧
+## 4. Edge — public content, CDN-fast ✅
 
 | | | |
 |---|---|---|
 | ✅ Signed content-addressed snapshot chunks | ✅ ETag / 304 | ✅ Cache-Control + stale-while-revalidate |
-| ✅ HMAC tamper verification | **EDGE** | 🔧 Auto-publish public queries on change |
-| 🔧 Snapshot URL advertised in hello | 🗺 Edge relay node, self-hostable | 🗺 Diff-chunk streaming from edge |
+| ✅ HMAC tamper verification | **EDGE** | ✅ Auto-publish public queries on every change |
+| ✅ Snapshot URL advertised in hello; boot + diff catchup — 12,326 B snapshot ~1 ms loopback origin, ETag revalidation 304 / 0 B | 🗺 Edge relay node, self-hostable | 🗺 Diff-chunk streaming from edge |
 
 Why it matters: sockets cannot be CDN-cached, so public queries
 compile to Git-style content-addressed chunks instead of pretending.
 This is the supporting invention for the place REST was right.
+Honest remnant: cold-cache edge boot on 2G (2,386 ms) still loses to
+piggyback+compression — it wins when the snapshot is CDN/browser
+cached or rendered before the socket opens; multi-node edge
+publishing is last-writer-wins, uncoordinated.
 
 ## 5. Blob — files without the pain ✅
 
@@ -83,25 +94,26 @@ This is the supporting invention for the place REST was right.
 Why it matters: large binaries never belong in diffs. State holds a
 reference; bytes move once, resumably, and identical files cost once.
 
-## 6. Bridge — REST at the border 🔧
+## 6. Bridge — REST at the border ✅
 
 | | | |
 |---|---|---|
 | ✅ REST outward: queries + actions over HTTP | ✅ API keys + scopes + rate limit | ✅ Idempotent webhook inbox → diffs |
-| ✅ OpenAPI import (minimal) | **BRIDGE** | 🔧 OpenAPI generation from registry |
-| 🔧 CORS support | 🔧 Webhook HMAC signature verification | 🗺 More importers (GraphQL, gRPC) |
+| ✅ OpenAPI import (minimal) | **BRIDGE** | ✅ OpenAPI generation from registry — 5 paths in 12 ms |
+| ✅ CORS support | ✅ Webhook HMAC signature verification | 🗺 More importers (GraphQL, gRPC) |
 
 Why it matters: third parties speak REST; that is not changing.
 Restless inside, REST at the border — partners and scripts keep HTTP,
-our frontend never touches it.
+our frontend never touches it. Bridge HTTP query/action measured
+~1 ms median loopback.
 
-## 7. Trust — tested, measured, honest 🔧
+## 7. Trust — tested, measured, honest ✅
 
 | | | |
 |---|---|---|
-| ✅ 69 tests: unit + integration + conformance | ✅ Chaos tests: disconnect, duplicate, resume | ✅ Benchmark vs REST polling + full-payload |
+| ✅ 126 tests: unit + integration + conformance | ✅ Chaos tests: disconnect, duplicate, resume | ✅ Benchmark vs REST polling + full-payload |
 | ✅ Low-internet benchmark (2G/3G shaped) | **TRUST** | ✅ Losses published in README |
-| 🔧 Debugging: curl-like CLI + frame-log replay | 🔧 Fix programme: before/after benchmarks | 🗺 Hosted frame-log inspector |
+| ✅ Debugging: `restless query/action/tail` curl-like CLI (127–138 ms incl. Node spawn; tail first frame 123 ms) + dev debug endpoint, frame log with tokens redacted | ✅ Fix programme done: issues #15–#20 closed, before/after benchmarks published | 🗺 Hosted frame-log inspector |
 
 Why it matters: a protocol nobody can debug or verify is a liability.
 Every claim in the README has a number behind it, including the ones
@@ -121,15 +133,25 @@ what use reveals.
 
 ## Status, honestly
 
-- **Done:** core protocol, client, server, blob, bridge basics, CLI,
-  demo, benchmarks (loopback + low-internet), conformance/chaos tests.
-- **In progress (fix programme):** cold-start handshake, bulk-rewrite
-  bytes, debugging CLI/inspector, Edge auto-publish + boot-from-edge,
-  multi-node pub/sub + externalised stores, Bridge OpenAPI/CORS/
-  webhook signatures. Each fix lands as an issue → PR → green CI →
-  before/after benchmark.
-- **Roadmap:** binary frames, presence, blob GC/auth, npm publish,
-  real-app adoption, second implementation.
+- **Done:** core protocol, client, server, edge, blob, bridge, CLI,
+  demo, benchmarks (loopback + low-internet + fixes before/after),
+  conformance/chaos tests — **126 tests**, main `7bbe7f4`.
+- **Fix programme complete (issues #15–#20 closed):** cold-start
+  piggyback + HTTP bootstrap (2G first-visible 2,977 → 632 ms, beats
+  polling's 2,299 ms), bulk coalescing/compression/snapshot
+  substitution (10,874 → 990 B/mutation/reader vs polling 1,300 B),
+  curl-like debug CLI + frame log, Edge auto-publish + boot-from-edge
+  with diff catchup, multi-node stores/pubsub (7 ms cross-node
+  fan-out; **live Redis UNVERIFIED**, adapter mock-tested), Bridge
+  OpenAPI generation + CORS + webhook HMAC.
+- **In progress:** adoption — use it in a real app of ours.
+- **Roadmap:** binary frames, presence, blob GC/auth + S3, npm
+  publish, examples, second implementation, coordinated multi-node
+  edge publishing, per-subscription recompute scheduling.
+- **Remaining losses, stated:** piggyback alone loses slow-4G cold
+  start to one polling GET (bootstrap wins, at more wire bytes);
+  polling bytes keep dropping as its interval grows while staleness
+  grows; cold-cache edge boot loses on 2G; live Redis UNVERIFIED.
 
 ## How this chart is used
 
