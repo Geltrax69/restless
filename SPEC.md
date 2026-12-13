@@ -27,11 +27,22 @@ the server is the authority and diffs flow one way.
   present it on reconnect to resume (see below).
 - Frame `id`s are client-chosen strings, unique per in-flight request on
   that connection. Subscription ids and action ids share the namespace.
+- Additive v1 extensions are **negotiated** in `hello.capabilities`
+  (cold-start piggyback, batch frames, zlib compression, bulk
+  snapshots). A peer that does not offer them gets the original
+  frame shapes exactly; a server that does not understand them
+  ignores the extra hello fields and the client falls back to
+  plain `subscribe` frames. Negotiated data frames also carry
+  `rev`, a server-wide monotonic revision (see Bootstrap).
 
 ## Client → server frames
 
 ```jsonc
-{ "type": "hello",     "protocol": 1, "token": "…", "sessionId": "…", "lastSeq": 42 }
+{ "type": "hello",     "protocol": 1, "token": "…", "sessionId": "…", "lastSeq": 42,
+  "resumeToken": "…",
+  "subscriptions": [ { "id": "s1", "query": "tasks", "args": { "boardId": "b1" } } ],
+  "capabilities": { "piggyback": true, "batch": true, "compression": "zlib",
+                    "bulkSnapshot": true, "batchWindowMs": 4 } }
 { "type": "subscribe", "id": "s1", "query": "tasks", "args": { "boardId": "b1" } }
 { "type": "unsubscribe", "id": "s1" }
 { "type": "action",    "id": "a1", "name": "create", "args": { "title": "…" },
@@ -42,6 +53,22 @@ the server is the authority and diffs flow one way.
 - `hello` must be the first frame. `token` is optional and opaque; the
   server's `auth(token)` callback decides who it belongs to. `sessionId`
   and `lastSeq` are sent only when resuming a previous session.
+- **Cold-start piggyback:** `hello` may also carry `subscriptions`
+  (auth + subscriptions + resume token in one frame, so first render
+  costs one round trip after the socket opens instead of
+  hello → welcome → subscribe → snapshot). The server establishes
+  them during hello — authorize and evaluation included — and their
+  snapshots ride inside the first `welcome` frame (below).
+  `resumeToken` is the opaque token from a previous `welcome`;
+  clients send it alongside `sessionId`/`lastSeq` so old servers
+  still resume. If both identifiers are sent they must agree.
+  Duplicate subscription ids: last wins. Servers cap the count
+  (default 100); excess subscriptions get per-subscription errors.
+- `capabilities` offers optional features: `piggyback`, `batch`,
+  `compression: "zlib"`, `bulkSnapshot`, and a requested
+  `batchWindowMs` (server clamps it). Absent capabilities = old
+  client: no batch/compressed frames, no bulk substitution, no
+  `rev` fields, welcome keeps its original exact shape.
 - `subscribe` starts (or replaces, for a reused `id`) a live query.
 - `action` invokes a named server handler. `idempotencyKey` is required
   and must be stable across retries of the same logical action — the
@@ -53,17 +80,53 @@ the server is the authority and diffs flow one way.
 ## Server → client frames
 
 ```jsonc
-{ "type": "welcome",  "sessionId": "…", "seq": 0, "resumed": false }
-{ "type": "snapshot", "id": "s1", "query": "tasks", "args": {…}, "data": {…}, "seq": 1 }
-{ "type": "diff",     "id": "s1", "seq": 2, "patch": [ /* PatchOp[] */ ] }
-{ "type": "ack",      "id": "a1", "result": {…}, "seq": 3 }
+{ "type": "welcome",  "sessionId": "…", "seq": 2, "resumed": false,
+  "resumeToken": "…",
+  "capabilities": { "piggyback": true, "batch": true, "compression": "zlib",
+                    "bulkSnapshot": true, "batchWindowMs": 4,
+                    "compressionThresholdBytes": 1024, "bulkSnapshotRatio": 0.85 },
+  "snapshots": [ { "type": "snapshot", "id": "s1", "query": "tasks",
+                   "args": {…}, "data": {…}, "seq": 1, "rev": 7 } ],
+  "subscriptionErrors": [ { "type": "error", "id": "s2",
+                            "code": "forbidden", "message": "…" } ],
+  "rev": 7 }
+{ "type": "snapshot", "id": "s1", "query": "tasks", "args": {…}, "data": {…}, "seq": 1, "rev": 7 }
+{ "type": "diff",     "id": "s1", "seq": 2, "patch": [ /* PatchOp[] */ ], "rev": 8 }
+{ "type": "ack",      "id": "a1", "result": {…}, "seq": 3, "rev": 9 }
+{ "type": "batch",    "seq": 5, "frames": [ /* snapshot|diff|ack, seq order */ ] }
+{ "type": "compressed", "seq": 5, "encoding": "zlib", "data": "<base64>" }
 { "type": "error",    "id": "a1", "code": "forbidden", "message": "…" }
 { "type": "pong",     "t": 1734000000000 }
 ```
 
 - `welcome` answers `hello`. `resumed: true` means the server replayed
   the frames the client missed; `false` means the client must
-  re-subscribe and accept fresh snapshots.
+  re-subscribe and accept fresh snapshots. For an extended hello
+  (capabilities / subscriptions / resumeToken present) it also
+  carries `resumeToken`, the negotiated `capabilities`, and — when
+  subscriptions were piggybacked — `snapshots` plus
+  `subscriptionErrors` for the ones that failed (a failed
+  subscription never fails the hello; auth failure still does).
+  Each welcome snapshot has its own `seq` (≤ `welcome.seq`) and is
+  in the resume buffer. On a resumed session, piggybacked
+  subscriptions that already exist unchanged get no snapshot
+  (replay covers them); new or changed ones are snapshotted and
+  their superseded replay frames are withheld. A plain old hello
+  gets the original exact welcome shape with none of these fields.
+- `batch` coalesces a burst of data frames (snapshot/diff/ack only,
+  in `seq` order, never nested; `batch.seq` is the highest inner
+  seq). Clients apply every inner frame, then emit once per
+  affected subscription with its final state; ack promises resolve
+  after those emits. Only sent to clients that negotiated `batch`.
+- `compressed` wraps one data frame (welcome/batch/snapshot/diff/
+  ack): zlib (RFC 1950) + base64, `seq` equal to the inner frame's.
+  Only for negotiated `compression: "zlib"`, only at/above the
+  server threshold (default 1024 bytes), and only when smaller.
+  Error/pong frames are never batched or compressed.
+- `rev` (negotiated sessions only) is a server-wide monotonic
+  revision stamped on snapshot/diff/ack frames in creation order.
+  It exists to reconcile the HTTP bootstrap against the socket
+  stream; per-session ordering is still `seq`.
 - `snapshot` is the full current value of a live query, sent once per
   subscription (and again after a non-resumed reconnect).
 - `diff` is an incremental patch against the last value sent for that
@@ -126,11 +189,73 @@ session, and sends a `diff` frame if anything changed. Recomputation is
 deliberately simple — there is no incremental view maintenance — so live
 functions should be cheap or cached by the application.
 
+### Cold start
+
+Two mechanisms, usable together:
+
+1. **Piggybacked hello** (above): auth, subscriptions and the
+   resume token travel in the first client frame; snapshots return
+   inside the first server frame. A client that calls `live()`
+   before `connect()` renders from the welcome — one round trip
+   after socket open, no subscribe round trip. Against an old
+   server the welcome has no `snapshots` field and the client
+   falls back to `subscribe` frames automatically.
+2. **HTTP snapshot bootstrap** (opt-in client option): in parallel
+   with the socket connect, the client POSTs
+   `{ token?, subscriptions: [{id, query, args}] }` to
+   `<path>/bootstrap` (token may be a Bearer header instead).
+   The response is
+   `{ type: "bootstrap", rev, snapshots: [{id, query, args, data, rev}], errors: [error…] }`,
+   `Cache-Control: no-store`, gzipped above the compression
+   threshold when accepted. Auth failure is a 401 for the whole
+   request; per-subscription failures ride `errors`. `listen()`
+   serves the endpoint; with `attach()` the app routes
+   `server.handleBootstrap(req, res)` (or `bootstrapHandler()` /
+   the express adapter) itself.
+   **Reconciliation by `rev`:** a bootstrap snapshot renders as
+   soon as it lands, unless socket state with a higher `rev` was
+   already applied (then it is discarded). Socket frames older
+   than a rendered bootstrap snapshot still update the
+   authoritative replica silently but are not rendered until a
+   frame with `rev` ≥ the bootstrap rev arrives — so neither path
+   can overwrite newer state with stale state, and the diff chain
+   (whose base is the socket snapshot) is never disturbed.
+
+### Bulk changes and coalescing
+
+For negotiated `batch` sessions the server coalesces outbound
+data frames over a short window (default 4 ms; client may request,
+server clamps to `maxBatchWindowMs`, default 50; 0 = same-turn
+coalescing; negative server option disables batching). Inside the
+window, repeated changes to one subscription collapse to a single
+frame built at flush time from the last state sent to the latest
+state — intermediate states cost zero bytes, the same
+latest-state-wins trade-off as backpressure coalescing. A flush
+with one frame sends it bare; with more, one `batch` frame.
+Batches flush early at `maxBatchFrames` (default 100) or
+~`maxBatchBytes` (default 256 KiB) queued. Diff-before-ack order
+is preserved inside a batch. Frames are seq-stamped and buffered
+for resume at flush time; disconnecting mid-window flushes the
+queue into the resume buffer. Resume replay itself stays
+frame-by-frame so clients observe intermediate states in order.
+
+**Bulk fallback:** when a diff frame would be at least
+`bulkSnapshotRatio` (default 0.85) of the snapshot frame's size
+(and at least `bulkSnapshotMinBytes`, default 512), the server
+sends a snapshot instead of the diff — no larger, cheaper to
+apply, compresses at least as well (the compressed-snapshot
+fallback when compression is negotiated). Only for sessions that
+negotiated `bulkSnapshot`; other clients keep receiving diffs,
+and small changes always stay diffs. Clients must therefore
+accept a `snapshot` for an existing subscription at any time
+(the reference client always has).
+
 ### Resume
 
 The server keeps a per-session ring buffer of recently sent frames
 (default 1000). On reconnect the client sends `hello` with its previous
-`sessionId` and the highest `seq` it applied as `lastSeq`:
+`sessionId` (and/or the `resumeToken` from its last welcome) and the
+highest `seq` it applied as `lastSeq`:
 
 - If the buffer still covers `lastSeq`, the server replays every buffered
   frame with `seq > lastSeq`, then answers `welcome` with
@@ -215,6 +340,11 @@ The core protocol above is `@restless/protocol` + `@restless/client` +
 client's version answers `error` with code `version` and closes. Additive
 changes (new optional fields, new frame types a peer may ignore) do not
 bump the version; changing the meaning of an existing field does.
+The cold-start/bulk extensions are additive and negotiated:
+new client ↔ old server falls back to subscribe frames and plain
+diffs; old client ↔ new server receives the original frame shapes
+(no batch/compressed frames, no bulk substitution, no `rev`, exact
+original welcome) because it offered no capabilities.
 
 ## Security notes
 
@@ -223,6 +353,13 @@ bump the version; changing the meaning of an existing field does.
   from their own auth system and pass them to `auth()`.
 - Live-query arguments are untrusted input: validate them in `authorize`
   and in the handler, exactly as you would a REST query string.
+- The bootstrap endpoint takes the same bearer token as `hello`
+  (body or `Authorization` header) over HTTP: serve it over HTTPS
+  outside localhost, same as `wss://`. Its responses are per-user
+  and `no-store`; the default CORS origin is `*` (bearer tokens,
+  no cookies) — restrict it with `bootstrapCorsOrigin` if your
+  deployment needs to. `resumeToken` is a bearer credential for
+  the session: treat it like the token.
 - Edge chunks are public by design — never publish a private query to the
   edge. Blob refs are content hashes: knowing a hash grants read access
   unless the application checks authorization before serving.
