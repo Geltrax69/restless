@@ -32,8 +32,7 @@ the server is the authority and diffs flow one way.
 
 ```jsonc
 { "type": "hello",     "protocol": 1, "token": "…", "sessionId": "…", "lastSeq": 42 }
-{ "type": "subscribe", "id": "s1", "query": "tasks", "args": { "boardId": "b1" },
-  "bootSeq": 7 }
+{ "type": "subscribe", "id": "s1", "query": "tasks", "args": { "boardId": "b1" } }
 { "type": "unsubscribe", "id": "s1" }
 { "type": "action",    "id": "a1", "name": "create", "args": { "title": "…" },
   "idempotencyKey": "9f1c…" }
@@ -44,8 +43,6 @@ the server is the authority and diffs flow one way.
   server's `auth(token)` callback decides who it belongs to. `sessionId`
   and `lastSeq` are sent only when resuming a previous session.
 - `subscribe` starts (or replaces, for a reused `id`) a live query.
-  Optional `bootSeq` (additive, fix 4) is the publisher seq of an edge
-  snapshot the client already booted from; see Edge auto-publish below.
 - `action` invokes a named server handler. `idempotencyKey` is required
   and must be stable across retries of the same logical action — the
   client library generates one per `call()` and reuses it when flushing
@@ -56,8 +53,7 @@ the server is the authority and diffs flow one way.
 ## Server → client frames
 
 ```jsonc
-{ "type": "welcome",  "sessionId": "…", "seq": 0, "resumed": false,
-  "edgeSnapshotUrl": "https://cdn.example/edge/latest/{query}?args={args}" }
+{ "type": "welcome",  "sessionId": "…", "seq": 0, "resumed": false }
 { "type": "snapshot", "id": "s1", "query": "tasks", "args": {…}, "data": {…}, "seq": 1 }
 { "type": "diff",     "id": "s1", "seq": 2, "patch": [ /* PatchOp[] */ ] }
 { "type": "ack",      "id": "a1", "result": {…}, "seq": 3 }
@@ -65,9 +61,7 @@ the server is the authority and diffs flow one way.
 { "type": "pong",     "t": 1734000000000 }
 ```
 
-- `welcome` answers `hello`. Optional `edgeSnapshotUrl` (additive,
-  fix 4) advertises the edge snapshot URL template for public queries.
-  `resumed: true` means the server replayed
+- `welcome` answers `hello`. `resumed: true` means the server replayed
   the frames the client missed; `false` means the client must
   re-subscribe and accept fresh snapshots.
 - `snapshot` is the full current value of a live query, sent once per
@@ -200,40 +194,6 @@ The core protocol above is `@restless/protocol` + `@restless/client` +
   max-age=…, stale-while-revalidate=…`, 304 handling, and HMAC-SHA256
   signatures (`.verify(chunk)`). For read-mostly public data that CDNs
   should cache.
-
-### Edge auto-publish + snapshot boot (fix 4)
-
-Register a query `{ public: true, publicArgs: [{}] }` and pass
-`edge: createEdgeAutoPublisher(edge, { baseUrl })` to
-`createRestlessServer`, mounting `edge.handler()` on an HTTP origin.
-Every change (action, `publish()`, subscribe, `publishEdge()`)
-republishes that query+args variant as a signed snapshot chunk
-carrying a server-global publisher `seq` (only on actual change).
-Public values are computed with an anonymous ctx and must be identical
-for every viewer; if `authorize` rejects anonymous, nothing publishes.
-
-Two URLs per variant: the immutable chunk `/edge/<hash>`
-(`Cache-Control: public, max-age=31536000, stale-while-revalidate=86400`,
-strong `ETag`, 304 on `If-None-Match`) and the mutable latest pointer
-`/edge/latest/<query>?args=<json>`
-(`Cache-Control: public, max-age=0, stale-while-revalidate=30`, `ETag`
-of the current chunk, `Content-Location` of the immutable URL, 304
-when unchanged). The welcome frame advertises the pointer as a
-`{query}`/`{args}` template in `edgeSnapshotUrl`.
-
-Clients opt in with `edgeBoot: true` (use the advertised template) or
-`edgeBoot: { snapshotUrl }` (exact pinned chunk URL, template, or
-function). The replica is seeded and emitted from the HTTP snapshot,
-then `subscribe` carries `bootSeq`; when the server still holds that
-state (bounded history, default 100 per variant) it replies with a
-diff to current — empty when already current — instead of a snapshot.
-Unknown/evicted `bootSeq`, boot fetch failure, query/args mismatch, or
-chunk hash mismatch all fall back to a normal snapshot. Limits:
-variants are learned from `publicArgs`, subscriptions, and
-`publishEdge()` (an unseeded variant with no subscribers is not
-published); history and latest pointers are in-memory per process;
-the HMAC secret never reaches clients, so boot integrity is the
-content hash plus TLS.
 - **`@restless/blob`** — chunked resumable upload/download with sha256
   content addressing and dedupe (the tus idea): create an upload, write
   chunks at offsets, ask status for the next offset after a disconnect,
@@ -241,13 +201,26 @@ content hash plus TLS.
 - **`@restless/bridge`** — an HTTP façade for things that cannot speak
   the protocol: `GET /queries/:name`, `POST /actions/:name` behind API
   keys with scopes and a token-bucket rate limit; a webhook inbox
-  (`POST /webhooks/:name`, `Idempotency-Key` dedupe) whose handlers mutate
-  state and `publish()` diffs to live clients; and a minimal
-  `importOpenAPI` that turns described upstream endpoints into action
-  stubs via explicit mapping.
-- **`@restless/cli`** — `restless init|dev|doctor|inspect|replay`:
-  scaffold an app, run it, check the environment, pretty-print JSONL
-  frame logs, and replay recorded client frames at a server.
+  (`POST /webhooks/:name`, `Idempotency-Key` dedupe, optional
+  HMAC-SHA256 signature verification — `sha256=<hex>` over the raw body
+  or timestamped `t=…,v1=…`) whose handlers mutate state and
+  `publish()` diffs to live clients; OpenAPI 3 generation from the
+  live/action registry (`server.registry()`, handler
+  `description`/`inputSchema`/`outputSchema` when declared), served as
+  JSON at `GET /openapi.json` (key required when API keys are
+  configured); configurable CORS (off by default); one REST error shape
+  on every route, `{error:{code,message,status,requestId}}`; and a
+  minimal `importOpenAPI` that turns described upstream endpoints into
+  action stubs via explicit mapping.
+- **`@restless/cli`** — `restless init|dev|doctor|inspect|replay` plus
+  `query|action|tail`, curl for a running server: one-shot live query /
+  action and a subscribing tail with pretty diffs
+  (`~ tasks[0].done = true`), over the wire protocol by default or
+  HTTP against the bridge / dev debug endpoint. `--log` exports frames
+  as JSONL (`{ts,dir,frame}`, hello tokens redacted) for
+  `inspect`/`replay --token …`. The server's HTTP debug endpoint
+  (`/__restless/debug`: index, query, action, frame-log export) is
+  **off by default**, warns loudly when enabled, and is dev-only.
 
 ## Versioning
 
