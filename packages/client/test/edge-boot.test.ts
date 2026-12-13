@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert";
 import { createServer, type Server } from "node:http";
 import { WebSocket } from "ws";
-import { createRestlessServer, type RestlessServer } from "@restless/server";
-import { createEdge, createEdgeAutoPublisher, type SignedChunk } from "@restless/edge";
+import { createRestlessServer, type RestlessServer } from "@geltraxgt/restless-server";
+import { createEdge, createEdgeAutoPublisher, type SignedChunk } from "@geltraxgt/restless-edge";
 import { RestlessClient, type WebSocketImpl } from "../src/index.js";
 
 const WS = WebSocket as unknown as WebSocketImpl;

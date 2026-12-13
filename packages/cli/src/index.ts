@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * @restless/cli — `restless` bin.
+ * @geltraxgt/restless-cli — `restless` bin.
  * Commands: init, dev, doctor, inspect, replay, query, action, tail. All actually run;
  * init/doctor/inspect/dev/replay are covered by child_process tests.
  */

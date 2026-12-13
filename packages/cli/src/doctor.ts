@@ -30,9 +30,9 @@ export async function cmdDoctor(port: number): Promise<number> {
       const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
       ok(`package.json found (${pkg.name ?? 'unnamed'})`);
       const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-      const restlessDeps = Object.keys(deps).filter((d) => d.startsWith('@restless/'));
-      if (restlessDeps.length) ok(`@restless deps declared: ${restlessDeps.join(', ')}`);
-      else warn('no @restless/* dependencies declared in package.json');
+      const restlessDeps = Object.keys(deps).filter((d) => d.startsWith('@geltraxgt/restless-'));
+      if (restlessDeps.length) ok(`Restless deps declared: ${restlessDeps.join(', ')}`);
+      else warn('no @geltraxgt/restless-* dependencies declared in package.json');
     } catch {
       fail('package.json exists but is not valid JSON');
     }

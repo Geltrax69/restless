@@ -2,8 +2,8 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const SERVER_MJS = `// Example Restless app scaffolded by \`restless init\`.
-// Uses the @restless/server contract API: createRestlessServer, .live, .action, .listen.
-import { createRestlessServer } from '@restless/server';
+// Uses the @geltraxgt/restless-server contract API: createRestlessServer, .live, .action, .listen.
+import { createRestlessServer } from '@geltraxgt/restless-server';
 
 const tasks = [{ id: 1, title: 'Try Restless', done: false }];
 let nextId = 2;
@@ -39,7 +39,7 @@ const INDEX_HTML = `<!doctype html>
   <h1>Restless example</h1>
   <p>Live state demo scaffolded by <code>restless init</code>.
      Start the server with <code>npm run dev</code>, then connect a
-     <code>@restless/client</code> to <code>ws://localhost:3000</code>,
+     <code>@geltraxgt/restless-client</code> to <code>ws://localhost:3000</code>,
      subscribe to the <code>tasks</code> live query, and call the
      <code>createTask</code> / <code>toggleTask</code> actions.
      Open two tabs: both update from server-pushed diffs, no polling.</p>
@@ -59,7 +59,7 @@ npm run dev        # or: restless dev
 - \`server.mjs\` — live \`tasks\` query + \`createTask\`/\`toggleTask\` actions
   (demo auth token: \`demo\`).
 - \`index.html\` — starting point for the web UI; connect with
-  \`@restless/client\` to \`ws://localhost:3000\`.
+  \`@geltraxgt/restless-client\` to \`ws://localhost:3000\`.
 `;
 
 export function cmdInit(dirArg: string | undefined, force: boolean): number {
@@ -76,7 +76,7 @@ export function cmdInit(dirArg: string | undefined, force: boolean): number {
       version: '0.1.0',
       type: 'module',
       scripts: { dev: 'node server.mjs' },
-      dependencies: { '@restless/server': '*', '@restless/client': '*' },
+      dependencies: { '@geltraxgt/restless-server': '^0.1.0', '@geltraxgt/restless-client': '^0.1.0' },
     }, null, 2) + '\n',
     'server.mjs': SERVER_MJS,
     'index.html': INDEX_HTML,

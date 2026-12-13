@@ -1,6 +1,25 @@
 {
-  "name": "@restless/bridge",
+  "name": "@geltraxgt/restless-bridge",
   "version": "0.1.0",
+  "description": "Restless bridge: HTTP queries/actions with API keys, scopes, rate limits, webhook inbox, OpenAPI",
+  "license": "MIT",
+  "author": "Lalit Singh",
+  "homepage": "https://github.com/GeltraxGT/restless#readme",
+  "bugs": {
+    "url": "https://github.com/GeltraxGT/restless/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GeltraxGT/restless.git",
+    "directory": "packages/bridge"
+  },
+  "keywords": [
+    "restless",
+    "realtime",
+    "websocket",
+    "live-queries",
+    "bridge"
+  ],
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -10,9 +29,19 @@
       "import": "./dist/src/index.js"
     }
   },
+  "files": [
+    "dist/src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test dist/test/*.test.js"
+    "test": "node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {}
 }

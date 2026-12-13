@@ -7,7 +7,7 @@
  *
  * To run more than one node behind a load balancer, give every node
  * the same three stores (see `createRedisStores` in
- * `@restless/server/redis`, or implement these interfaces yourself):
+ * `@geltraxgt/restless-server/redis`, or implement these interfaces yourself):
  *
  * - {@link PubSubStore} — publish fan-out. When a node recomputes
  *   live queries (after an action or `publish()`), it broadcasts a
@@ -35,7 +35,7 @@
  * cross-process sharing on their own.
  */
 
-import { clone, type ServerFrame } from "@restless/protocol";
+import { clone, type ServerFrame } from "@geltraxgt/restless-protocol";
 
 /* ------------------------------------------------------------------ */
 /* Session store                                                       */

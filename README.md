@@ -36,7 +36,7 @@ npm test              # build + unit/integration/conformance tests
 Server:
 
 ```ts
-import { createRestlessServer } from '@restless/server';
+import { createRestlessServer } from '@geltraxgt/restless-server';
 
 const restless = createRestlessServer({
   auth: (token) => verifyToken(token),          // -> user ctx | null
@@ -52,7 +52,7 @@ await restless.listen(4731);                    // or .attach(httpServer, '/rest
 Client:
 
 ```ts
-import { RestlessClient } from '@restless/client';
+import { RestlessClient } from '@geltraxgt/restless-client';
 
 const client = new RestlessClient('wss://example.com/restless', { token });
 await client.connect();
@@ -61,19 +61,19 @@ await client.call('create', { title: 'Ship it' });    // queues offline, deduped
 ```
 
 That is the demo app (`apps/demo/server.ts` + page) with the names filled
-in. React users get `useLive(client, query, args)` from `@restless/client`.
+in. React users get `useLive(client, query, args)` from `@geltraxgt/restless-client`.
 
 ## Packages
 
 | Package | What it is |
 |---|---|
-| `@restless/protocol` | Frames, `diff`/`applyPatch`, error codes, `PROTOCOL_VERSION` |
-| `@restless/client` | Live replicas, offline outbox, reconnect+resume, optimistic calls, React hook |
-| `@restless/server` | Sessions, subscriptions, action dispatch, idempotency, backpressure coalescing |
-| `@restless/edge` | Public queries auto-published as signed content-addressed chunks for CDNs (ETag, SWR, HMAC); clients boot from the snapshot + diff-catch-up by seq |
-| `@restless/blob` | Chunked resumable uploads/downloads, sha256 refs, dedupe, Range |
-| `@restless/bridge` | HTTP queries/actions with API keys+scopes+rate limit, webhook inbox, OpenAPI import |
-| `@restless/cli` | `restless init / dev / doctor / inspect / replay / query / action / tail` |
+| `@geltraxgt/restless-protocol` | Frames, `diff`/`applyPatch`, error codes, `PROTOCOL_VERSION` |
+| `@geltraxgt/restless-client` | Live replicas, offline outbox, reconnect+resume, optimistic calls, React hook |
+| `@geltraxgt/restless-server` | Sessions, subscriptions, action dispatch, idempotency, backpressure coalescing |
+| `@geltraxgt/restless-edge` | Public queries auto-published as signed content-addressed chunks for CDNs (ETag, SWR, HMAC); clients boot from the snapshot + diff-catch-up by seq |
+| `@geltraxgt/restless-blob` | Chunked resumable uploads/downloads, sha256 refs, dedupe, Range |
+| `@geltraxgt/restless-bridge` | HTTP queries/actions with API keys+scopes+rate limit, webhook inbox, OpenAPI import |
+| `@geltraxgt/restless-cli` | `restless init / dev / doctor / inspect / replay / query / action / tail` |
 
 Public read-mostly queries can skip the cold-start snapshot: mark them
 `{ public: true }`, pass `edge: createEdgeAutoPublisher(edge, { baseUrl })`
@@ -239,9 +239,9 @@ at the edge, uncoordinated.
 Pick one polling screen. Its GET handler becomes a `live` query (same
 code, returns instead of sends), its mutations become `action`s, and the
 client deletes refetch/cache-invalidation code. Keep HTTP where it is
-right: public cacheable reads → `@restless/edge`, partners/scripts →
-`@restless/bridge`, webhooks → bridge inbox + `publish()`, uploads →
-`@restless/blob`. Full guide with mapping table and pitfalls:
+right: public cacheable reads → `@geltraxgt/restless-edge`, partners/scripts →
+`@geltraxgt/restless-bridge`, webhooks → bridge inbox + `publish()`, uploads →
+`@geltraxgt/restless-blob`. Full guide with mapping table and pitfalls:
 [docs/migrate-from-rest.md](docs/migrate-from-rest.md).
 
 ## Limits
@@ -261,7 +261,7 @@ right: public cacheable reads → `@restless/edge`, partners/scripts →
 - **Idempotency is retry protection**, bounded-cache sized, not an
   exactly-once ledger across eviction or restarts.
 - Live values must be JSON-serialisable; large binaries go through
-  `@restless/blob` refs, not diffs.
+  `@geltraxgt/restless-blob` refs, not diffs.
 - The demo's auth token (`demo`) and in-memory board are a demo.
 
 ## Roadmap

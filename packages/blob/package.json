@@ -1,6 +1,25 @@
 {
-  "name": "@restless/blob",
+  "name": "@geltraxgt/restless-blob",
   "version": "0.1.0",
+  "description": "Restless blob: chunked resumable uploads/downloads, sha256 refs, dedupe, Range",
+  "license": "MIT",
+  "author": "Lalit Singh",
+  "homepage": "https://github.com/GeltraxGT/restless#readme",
+  "bugs": {
+    "url": "https://github.com/GeltraxGT/restless/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GeltraxGT/restless.git",
+    "directory": "packages/blob"
+  },
+  "keywords": [
+    "restless",
+    "realtime",
+    "websocket",
+    "live-queries",
+    "blob"
+  ],
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -10,9 +29,19 @@
       "import": "./dist/src/index.js"
     }
   },
+  "files": [
+    "dist/src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test dist/test/*.test.js"
+    "test": "node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {}
 }

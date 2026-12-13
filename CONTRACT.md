@@ -47,7 +47,7 @@ Semantics:
 - Backpressure basics: server checks `bufferedAmount`, coalesces diffs for
   slow sockets (latest state wins), never unbounded queue. Document honestly.
 
-## packages/client (@restless/client)
+## packages/client (@geltraxgt/restless-client)
 
 `new RestlessClient(url, {token?, WebSocketImpl?, storage?, reconnect?})`
 - `.connect()`, `.close()`, `.live(query,args,cb) -> {unsubscribe,get()}`,
@@ -63,7 +63,7 @@ Semantics:
   loose typing so build needs no react types... if needed add @types/react
   devDep only in client pkg).
 
-## packages/server (@restless/server)
+## packages/server (@geltraxgt/restless-server)
 
 `createRestlessServer({auth?})` -> `.live(name,fn,opts?)`,
 `.action(name,fn,opts?)`, `.publish(query?)`, `.attach(httpServer,path?)`,
@@ -73,7 +73,7 @@ After each successful action, recompute affected subscriptions, send diffs.
 Also export `expressAdapter`/`fastifyAdapter` thin wrappers + test with
 plain `node:http` at minimum (no express/fastify deps).
 
-## packages/edge (@restless/edge)
+## packages/edge (@geltraxgt/restless-edge)
 
 Public live query -> signed content-addressed snapshot+diff chunks.
 - `createEdge({secret, store?})`: `.publish(query,args,data) -> {hash,url}`,
@@ -82,7 +82,7 @@ Public live query -> signed content-addressed snapshot+diff chunks.
   304 on If-None-Match. HMAC-SHA256 signature over chunk, `.verify(chunk)`.
   Content addressing = sha256 of canonical JSON (credit Git idea).
 
-## packages/blob (@restless/blob)
+## packages/blob (@geltraxgt/restless-blob)
 
 Chunked resumable upload/download, sha256 content addressing, dedupe.
 - `createBlobStore({dir})`: `.createUpload({size?,name?}) -> uploadId`,
@@ -93,7 +93,7 @@ Chunked resumable upload/download, sha256 content addressing, dedupe.
   POST /blobs/uploads/:id/complete, GET /blobs/:hash (Range support).
   Credit tus idea. Resume = status tells client next offset.
 
-## packages/bridge (@restless/bridge)
+## packages/bridge (@geltraxgt/restless-bridge)
 
 - `createBridge(restlessServer, {apiKeys:{key:{scopes:[]}}, rateLimit?})`
   `.handler()` http: `GET /queries/:name?args=<json>`,
@@ -106,7 +106,7 @@ Chunked resumable upload/download, sha256 content addressing, dedupe.
   the upstream via fetch; mapping config explicit; honest scope in README.
   Test with a local upstream http server, no external network.
 
-## packages/cli (@restless/cli)
+## packages/cli (@geltraxgt/restless-cli)
 
 Bin `restless` (shebang, exec bit): `init [dir]` scaffolds example app,
 `dev` runs demo/example server if present else prints guidance + starts a

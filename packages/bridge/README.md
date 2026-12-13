@@ -1,4 +1,4 @@
-# @restless/bridge
+# @geltraxgt/restless-bridge
 
 REST outward face for a Restless server: expose live queries and actions over
 plain HTTP, receive webhooks, and import an existing OpenAPI service as actions.
@@ -6,7 +6,7 @@ plain HTTP, receive webhooks, and import an existing OpenAPI service as actions.
 ## Server interface (adapter)
 
 The bridge has **no runtime dependencies** and does not import
-`@restless/server`. It codes against a small structural interface:
+`@geltraxgt/restless-server`. It codes against a small structural interface:
 
 ```ts
 interface BridgeServer {
@@ -29,7 +29,7 @@ either way). Tests use a fake implementing `BridgeServer`.
 
 ```ts
 import { createServer } from 'node:http';
-import { createBridge, importOpenAPI } from '@restless/bridge';
+import { createBridge, importOpenAPI } from '@geltraxgt/restless-bridge';
 
 const bridge = createBridge(server, {
   apiKeys: {

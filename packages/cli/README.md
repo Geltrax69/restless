@@ -1,4 +1,4 @@
-# @restless/cli
+# @geltraxgt/restless-cli
 
 The `restless` bin. Every command actually runs; `init`/`doctor`/`inspect`
 (and `dev`/`replay`) are tested via `child_process` against the real bin.
@@ -31,7 +31,7 @@ Notes:
   `subscribe`/`snapshot`, `action`/`ack` + `diff`, `ping`/`pong`) over `ws`,
   with a guidance page at `GET /` and `GET /healthz`. It is a dev aid, not the
   core server: no auth, no resume buffer, one in-memory state.
-- `init` scaffolds against the `@restless/server` contract API
+- `init` scaffolds against the `@geltraxgt/restless-server` contract API
   (`createRestlessServer`, `.live`, `.action`, `.listen`) and refuses to
   overwrite a non-empty directory without `--force`.
 - `inspect` exits 1 if any line is invalid JSON (line numbers reported)

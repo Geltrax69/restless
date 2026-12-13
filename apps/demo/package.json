@@ -1,5 +1,5 @@
 {
-  "name": "@restless/demo",
+  "name": "@geltraxgt/restless-demo",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -8,8 +8,8 @@
     "start": "node dist/server.js"
   },
   "dependencies": {
-    "@restless/server": "*",
-    "@restless/client": "*",
+    "@geltraxgt/restless-server": "^0.1.0",
+    "@geltraxgt/restless-client": "^0.1.0",
     "ws": "^8.18.0"
   }
 }

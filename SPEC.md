@@ -21,7 +21,7 @@ the server is the authority and diffs flow one way.
 
 - WebSocket (RFC 6455), one connection per client session.
 - Each frame is a single JSON object in one WebSocket text message.
-- `protocol` version is `1` (`PROTOCOL_VERSION` in `@restless/protocol`).
+- `protocol` version is `1` (`PROTOCOL_VERSION` in `@geltraxgt/restless-protocol`).
 - Every server data frame carries `seq`: a monotonically increasing
   per-session sequence number. Clients track the highest `seq` seen and
   present it on reconnect to resume (see below).
@@ -173,7 +173,7 @@ the server is the authority and diffs flow one way.
 ## Patch operations
 
 Diffs use a small JSON-patch-like vocabulary, implemented and tested in
-`@restless/protocol` (`diff(a, b)` and the pure `applyPatch(doc, patch)`,
+`@geltraxgt/restless-protocol` (`diff(a, b)` and the pure `applyPatch(doc, patch)`,
 which never mutates its input):
 
 ```jsonc
@@ -329,10 +329,10 @@ optimistic callback should be a pure function of the current replica.
 
 ## Companion packages
 
-The core protocol above is `@restless/protocol` + `@restless/client` +
-`@restless/server`. The rest of the monorepo builds on the same ideas:
+The core protocol above is `@geltraxgt/restless-protocol` + `@geltraxgt/restless-client` +
+`@geltraxgt/restless-server`. The rest of the monorepo builds on the same ideas:
 
-- **`@restless/edge`** — public live queries published as signed,
+- **`@geltraxgt/restless-edge`** — public live queries published as signed,
   content-addressed snapshot/diff chunks (sha256 of canonical JSON, the
   Git idea) served over HTTP with `ETag`, `Cache-Control: public,
   max-age=…, stale-while-revalidate=…`, 304 handling, and HMAC-SHA256
@@ -374,11 +374,11 @@ variants are learned from `publicArgs`, subscriptions, and
 published); history and latest pointers are in-memory per process;
 the HMAC secret never reaches clients, so boot integrity is the
 content hash plus TLS.
-- **`@restless/blob`** — chunked resumable upload/download with sha256
+- **`@geltraxgt/restless-blob`** — chunked resumable upload/download with sha256
   content addressing and dedupe (the tus idea): create an upload, write
   chunks at offsets, ask status for the next offset after a disconnect,
   complete to get `blob:sha256:…`. Downloads support HTTP `Range`.
-- **`@restless/bridge`** — an HTTP façade for things that cannot speak
+- **`@geltraxgt/restless-bridge`** — an HTTP façade for things that cannot speak
   the protocol: `GET /queries/:name`, `POST /actions/:name` behind API
   keys with scopes and a token-bucket rate limit; a webhook inbox
   (`POST /webhooks/:name`, `Idempotency-Key` dedupe, optional
@@ -392,7 +392,7 @@ content hash plus TLS.
   on every route, `{error:{code,message,status,requestId}}`; and a
   minimal `importOpenAPI` that turns described upstream endpoints into
   action stubs via explicit mapping.
-- **`@restless/cli`** — `restless init|dev|doctor|inspect|replay` plus
+- **`@geltraxgt/restless-cli`** — `restless init|dev|doctor|inspect|replay` plus
   `query|action|tail`, curl for a running server: one-shot live query /
   action and a subscribing tail with pretty diffs
   (`~ tasks[0].done = true`), over the wire protocol by default or

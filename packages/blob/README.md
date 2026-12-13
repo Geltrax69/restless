@@ -1,4 +1,4 @@
-# @restless/blob
+# @geltraxgt/restless-blob
 
 Chunked resumable uploads/downloads with sha256 content addressing and
 dedupe. The resumable shape (create an upload, write chunks at offsets,
@@ -12,7 +12,7 @@ live on disk, addressed by their hash.
 
 ```ts
 import { createServer } from 'node:http';
-import { createBlobStore } from '@restless/blob';
+import { createBlobStore } from '@geltraxgt/restless-blob';
 
 const blobs = createBlobStore({ dir: './.restless/blobs' });
 

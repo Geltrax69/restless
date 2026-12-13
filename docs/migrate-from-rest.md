@@ -14,10 +14,10 @@ HTTP door open for everything that still needs one.
 | `PATCH /tasks/:id` | `action('updateTask', …)` — partial fields in `args` |
 | `DELETE /tasks/:id` | `action('deleteTask', …)` |
 | Query params (`?filter=open&page=2`) | Live-query `args`; changing args = new subscription |
-| `ETag` / `Cache-Control` / CDN | `@restless/edge` for public, read-mostly queries |
-| Multipart upload + retry-from-zero | `@restless/blob` chunked resumable uploads |
-| Webhooks from third parties | `@restless/bridge` webhook inbox → mutate + `publish()` |
-| API keys for partners/scripts | `@restless/bridge` `GET /queries/:name`, `POST /actions/:name` |
+| `ETag` / `Cache-Control` / CDN | `@geltraxgt/restless-edge` for public, read-mostly queries |
+| Multipart upload + retry-from-zero | `@geltraxgt/restless-blob` chunked resumable uploads |
+| Webhooks from third parties | `@geltraxgt/restless-bridge` webhook inbox → mutate + `publish()` |
+| API keys for partners/scripts | `@geltraxgt/restless-bridge` `GET /queries/:name`, `POST /actions/:name` |
 | `401` / `403` | `error` frames: `unauthorized` / `forbidden` |
 | `Idempotency-Key` header (if you had one) | Built in: every action carries `idempotencyKey` |
 | Optimistic UI + rollback code | `client.call(…, { optimistic })` |
@@ -70,7 +70,7 @@ const sub = client.live('board', { id }, (board) => render(board));
 await client.call('createTask', { boardId: id, title });
 ```
 
-In React, `useLive(client, 'board', { id })` from `@restless/client`
+In React, `useLive(client, 'board', { id })` from `@geltraxgt/restless-client`
 wraps the same subscription. Loading state = "no snapshot yet"; error
 state = the `error` frame's code/message. There is no stale-while-
 revalidate dance because there is no cache to be stale.
@@ -78,13 +78,13 @@ revalidate dance because there is no cache to be stale.
 ### 5. Keep HTTP where HTTP is right
 
 - **Public/marketing data, SEO, CDN caching** → publish the query through
-  `@restless/edge` and let caches hold signed, content-addressed chunks.
-- **Partners, scripts, cron, curl** → `@restless/bridge` exposes the same
+  `@geltraxgt/restless-edge` and let caches hold signed, content-addressed chunks.
+- **Partners, scripts, cron, curl** → `@geltraxgt/restless-bridge` exposes the same
   queries/actions over HTTP with API keys, scopes and rate limits.
 - **Incoming webhooks** (payments, GitHub, …) → bridge webhook inbox;
   the handler mutates state and calls `publish()`, so live clients update
   without polling your webhook table.
-- **File uploads/downloads** → `@restless/blob`; store the returned
+- **File uploads/downloads** → `@geltraxgt/restless-blob`; store the returned
   `blob:sha256:…` ref in your documents like any other field.
 - **An upstream REST API you consume** → `importOpenAPI` in the bridge
   turns mapped endpoints into actions, so your client still speaks one

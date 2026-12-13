@@ -1,5 +1,5 @@
 /**
- * Redis-backed stores for multi-node Restless (`@restless/server/redis`).
+ * Redis-backed stores for multi-node Restless (`@geltraxgt/restless-server/redis`).
  *
  * `ioredis` is an OPTIONAL peer dependency: it is only loaded, via
  * dynamic import, when you call {@link createRedisStores} without
@@ -12,8 +12,8 @@
  * ```
  *
  * ```ts
- * import { createRestlessServer } from "@restless/server";
- * import { createRedisStores } from "@restless/server/redis";
+ * import { createRestlessServer } from "@geltraxgt/restless-server";
+ * import { createRedisStores } from "@geltraxgt/restless-server/redis";
  *
  * const stores = await createRedisStores({ url: process.env.REDIS_URL });
  * const server = createRestlessServer({ auth, stores });

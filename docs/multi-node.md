@@ -13,7 +13,7 @@ load balancer, give every node the same three **stores**:
 
 Any subset may be supplied; omitted stores keep the in-memory
 single-node behaviour. Interfaces live in
-`packages/server/src/stores.ts` (`@restless/server/stores`), with
+`packages/server/src/stores.ts` (`@geltraxgt/restless-server/stores`), with
 in-memory implementations (`createMemoryStores()`) that are also
 how you test a multi-node setup in one process.
 
@@ -28,8 +28,8 @@ npm install ioredis
 ```
 
 ```ts
-import { createRestlessServer } from "@restless/server";
-import { createRedisStores } from "@restless/server/redis";
+import { createRestlessServer } from "@geltraxgt/restless-server";
+import { createRedisStores } from "@geltraxgt/restless-server/redis";
 
 const stores = await createRedisStores({ url: process.env.REDIS_URL });
 const server = createRestlessServer({

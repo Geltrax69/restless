@@ -1,5 +1,5 @@
 /**
- * @restless/blob — chunked resumable uploads with sha256 content addressing
+ * @geltraxgt/restless-blob — chunked resumable uploads with sha256 content addressing
  * and dedupe. The resumable-upload shape (create, write chunks at offsets,
  * ask for status to resume, complete) is borrowed from tus; this code is
  * from scratch and deliberately much smaller.
@@ -460,7 +460,7 @@ export function createBlobStore(options: BlobStoreOptions): BlobStore {
       const cacheControl =
         opts.cacheControl ?? 'public, max-age=31536000, immutable';
       const esc = basePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      // Any mount prefix before basePath is allowed, as in @restless/edge.
+      // Any mount prefix before basePath is allowed, as in @geltraxgt/restless-edge.
       const uploadsRoute = new RegExp(`(?:^|.*)${esc}/uploads$`);
       const chunkRoute = new RegExp(`(?:^|.*)${esc}/uploads/([^/]+)/chunks$`);
       const completeRoute = new RegExp(`(?:^|.*)${esc}/uploads/([^/]+)/complete$`);

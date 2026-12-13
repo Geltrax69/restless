@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import { WebSocket, WebSocketServer } from "ws";
-import { createRestlessServer, type RestlessServer } from "@restless/server";
+import { createRestlessServer, type RestlessServer } from "@geltraxgt/restless-server";
 import { RestlessClient, type WebSocketImpl } from "../src/index.js";
 
 const WS = WebSocket as unknown as WebSocketImpl;

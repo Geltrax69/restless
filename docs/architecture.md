@@ -10,17 +10,17 @@
 └───────────────────────────┬────────────────────────────────────┘
                             │  one WebSocket, JSON frames (SPEC.md)
 ┌───────────────────────────▼────────────────────────────────────┐
-│  @restless/server                                              │
+│  @geltraxgt/restless-server                                              │
 │  sessions · subscriptions · seq + replay ring buffer           │
 │  action dispatch (auth, authorize, idempotency dedupe)         │
 │  recompute live queries ──▶ diff vs last-sent ──▶ diff frames  │
 │  backpressure: coalesce per subscription for slow sockets      │
 └──────┬──────────────────┬──────────────────┬───────────────────┘
        │                  │                  │
-  your state/DB     @restless/edge     @restless/bridge
+  your state/DB     @geltraxgt/restless-edge     @geltraxgt/restless-bridge
   (any store)       signed chunks      HTTP queries/actions,
                     for CDNs           webhooks, OpenAPI import
-                    @restless/blob     @restless/cli
+                    @geltraxgt/restless-blob     @geltraxgt/restless-cli
                     chunked uploads    init/dev/doctor/inspect/replay
 ```
 
@@ -51,7 +51,7 @@ Freshness is bounded by one round trip plus handler/recompute time.
 
 ## The pieces that carry the design
 
-### Diff/patch (`@restless/protocol`)
+### Diff/patch (`@geltraxgt/restless-protocol`)
 
 `diff(a, b)` produces `set`/`delete`/`splice` ops; `applyPatch` is pure.
 This is the bandwidth story: a one-field change in a 100-task board is a

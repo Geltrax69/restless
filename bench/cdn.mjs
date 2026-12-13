@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // CDN cold public load bench (issue #28): one public board snapshot
-// served by @restless/edge's latest pointer, fetched cold with
+// served by @geltraxgt/restless-edge's latest pointer, fetched cold with
 // identity / gzip / br, then revalidated (If-None-Match -> 304).
 //
 // Honesty notes: loopback only, so median ms is mostly local stack

@@ -1,4 +1,4 @@
-# @restless/edge
+# @geltraxgt/restless-edge
 
 Public live queries as signed, content-addressed snapshot/diff chunks that
 any CDN or browser cache can hold. Content addressing (address = hash of
@@ -9,7 +9,7 @@ only, no runtime dependencies.
 
 ```ts
 import { createServer } from 'node:http';
-import { createEdge } from '@restless/edge';
+import { createEdge } from '@geltraxgt/restless-edge';
 
 const edge = createEdge({ secret: process.env.EDGE_SECRET! });
 
@@ -20,7 +20,7 @@ snap.hash; // sha256 of the canonical JSON chunk
 snap.url;  // "/edge/<hash>"
 
 // Later, publish a diff against that snapshot instead of a full copy.
-// Patch ops are structurally identical to @restless/protocol's PatchOp.
+// Patch ops are structurally identical to @geltraxgt/restless-protocol's PatchOp.
 const diff = edge.publishDiff({
   query: 'tasks',
   args: { board: 7 },
@@ -76,4 +76,4 @@ Publishing is synchronous; `await edge.publish(...)` also works.
   distinct chunk published. Supply your own store for persistence or
   bounded retention.
 - Diff chunks reference their base by hash but this package does not apply
-  patches — use `applyPatch` from `@restless/protocol` on the client.
+  patches — use `applyPatch` from `@geltraxgt/restless-protocol` on the client.

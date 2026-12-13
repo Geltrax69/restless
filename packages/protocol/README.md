@@ -1,11 +1,11 @@
-# @restless/protocol
+# @geltraxgt/restless-protocol
 
 Wire format for Restless, protocol version 1: JSON frames over one
 WebSocket. Every server data frame (welcome/snapshot/diff/ack) carries
 a monotonically increasing per-session `seq`; error/pong don't.
 
 ```ts
-import { PROTOCOL_VERSION, diff, applyPatch, RestlessError } from "@restless/protocol";
+import { PROTOCOL_VERSION, diff, applyPatch, RestlessError } from "@geltraxgt/restless-protocol";
 
 const patch = diff(oldState, newState);   // PatchOp[]
 const next = applyPatch(oldState, patch); // pure, input untouched

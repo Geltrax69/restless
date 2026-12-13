@@ -1,8 +1,8 @@
 /**
- * @restless/bridge — REST outward face for a Restless server.
+ * @geltraxgt/restless-bridge — REST outward face for a Restless server.
  *
  * The bridge deliberately depends on a small structural interface
- * ({@link BridgeServer}) instead of importing @restless/server, so it can be
+ * ({@link BridgeServer}) instead of importing @geltraxgt/restless-server, so it can be
  * built and tested before/independently of the core server package, and so
  * any object with the same shape can be bridged.
  *
@@ -11,7 +11,7 @@
  * registries instead:
  *
  * ```ts
- * import { createBridge } from '@restless/bridge';
+ * import { createBridge } from '@geltraxgt/restless-bridge';
  * const bridge = createBridge(server, { apiKeys: { 'secret': { scopes: ['*'] } } });
  * http.createServer(bridge.handler()).listen(8080);
  * ```
@@ -46,7 +46,7 @@ export interface BridgeServer {
   query(name: string, args: unknown, ctx: BridgeContext): unknown | Promise<unknown>;
   act(name: string, args: unknown, ctx: BridgeContext, idempotencyKey?: string): unknown | Promise<unknown>;
   publish?(query?: string): void | Promise<void>;
-  /** Optional introspection for OpenAPI generation (@restless/server provides all three). */
+  /** Optional introspection for OpenAPI generation (@geltraxgt/restless-server provides all three). */
   liveNames?(): string[];
   actionNames?(): string[];
   registry?(): { live: RegistryEntryInfo[]; actions: RegistryEntryInfo[] };

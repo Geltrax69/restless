@@ -1,5 +1,5 @@
 /**
- * @restless/server — live queries + actions over one WebSocket.
+ * @geltraxgt/restless-server — live queries + actions over one WebSocket.
  *
  *   const server = createRestlessServer({ auth: (token) => users[token] ?? null });
  *   server.live("tasks", (args, ctx) => db.tasksFor(ctx.user));
@@ -35,7 +35,7 @@
  *   get the original frame shapes, unbatched and uncompressed.
  * - Multi-node (opt-in): pass shared `stores` (session /
  *   idempotency / pubsub — see ./stores.ts and
- *   `@restless/server/redis`) and every node fans publish notices
+ *   `@geltraxgt/restless-server/redis`) and every node fans publish notices
  *   out to the others, dedupes actions across nodes, and can resume
  *   sessions created elsewhere. Without stores, behaviour is the
  *   single-process in-memory original, unchanged.
@@ -85,10 +85,10 @@ import {
   type ServerFrame,
   type SnapshotFrame,
   type WelcomeFrame,
-} from "@restless/protocol";
+} from "@geltraxgt/restless-protocol";
 
-export { RestlessError } from "@restless/protocol";
-export type { RestlessErrorCode } from "@restless/protocol";
+export { RestlessError } from "@geltraxgt/restless-protocol";
+export type { RestlessErrorCode } from "@geltraxgt/restless-protocol";
 export {
   MemoryIdempotencyStore,
   MemoryPubSub,
@@ -109,7 +109,7 @@ import type { RestlessStores, StoredSession } from "./stores.js";
 
 /**
  * Pick a content encoding from `Accept-Encoding` (issue #28). Same
- * semantics as @restless/edge's negotiateContentEncoding, duplicated
+ * semantics as @geltraxgt/restless-edge's negotiateContentEncoding, duplicated
  * because neither package depends on the other: q-values honoured,
  * `*` covers unlisted codings, identity acceptable unless refused
  * (`identity;q=0`, or `*;q=0` with no explicit identity entry), ties
@@ -185,7 +185,7 @@ export interface HandlerOptions {
 }
 
 /**
- * Edge auto-publish hook (structural; `@restless/edge`'s
+ * Edge auto-publish hook (structural; `@geltraxgt/restless-edge`'s
  * `createEdgeAutoPublisher(edge, { baseUrl })` satisfies it, so the
  * server needs no runtime dependency on the edge package).
  */
@@ -811,7 +811,7 @@ export class RestlessServer {
     return result;
   }
 
-  /** Alias matching the @restless/bridge BridgeServer interface. */
+  /** Alias matching the @geltraxgt/restless-bridge BridgeServer interface. */
   async act(
     name: string,
     args: unknown = {},

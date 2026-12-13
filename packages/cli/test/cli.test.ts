@@ -70,12 +70,12 @@ test('init scaffolds an example app and refuses to clobber', async () => {
 test('doctor reports node/deps/port and exits 0', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'restless-doctor-'));
   writeFileSync(join(tmp, 'package.json'), JSON.stringify({
-    name: 'x', dependencies: { '@restless/server': '*' },
+    name: 'x', dependencies: { '@geltraxgt/restless-server': '*' },
   }));
   const res = await runCli(['doctor', '--port', '0'], tmp);
   assert.equal(res.code, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /Node \d+\./);
-  assert.match(res.stdout, /@restless deps declared: @restless\/server/);
+  assert.match(res.stdout, /Restless deps declared: @geltraxgt\/restless-server/);
   assert.match(res.stdout, /doctor: all critical checks passed/);
 });
 

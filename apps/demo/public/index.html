@@ -6,8 +6,8 @@
 <title>Restless demo — live task board, no REST</title>
 <script type="importmap">
 { "imports": {
-  "@restless/client": "/vendor/client/src/index.js",
-  "@restless/protocol": "/vendor/protocol/src/index.js"
+  "@geltraxgt/restless-client": "/vendor/client/src/index.js",
+  "@geltraxgt/restless-protocol": "/vendor/protocol/src/index.js"
 } }
 </script>
 <style>
@@ -118,7 +118,7 @@ document.getElementById('clear').onclick = () => { framesEl.innerHTML = ''; };
 const escapeHtml = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 // ------------------------------------------------- raw-protocol fallback
-// Used only if the built @restless/client bundle cannot be imported in the
+// Used only if the built @geltraxgt/restless-client bundle cannot be imported in the
 // browser (e.g. demo started before `npm run build`). It speaks the exact
 // frames in SPEC.md: hello/subscribe/action, snapshot+diff apply, offline
 // outbox with idempotency keys, reconnect with sessionId+lastSeq resume.
@@ -196,14 +196,14 @@ class RawClient {
 // ------------------------------------------------------------------- panels
 let ClientImpl = null, modeNote = '';
 try {
-  const mod = await import('@restless/client');
+  const mod = await import('@geltraxgt/restless-client');
   ClientImpl = mod.RestlessClient ?? mod.default;
   if (!ClientImpl) throw new Error('no RestlessClient export');
-  modeNote = 'Using the real <code>@restless/client</code> package in the browser ' +
+  modeNote = 'Using the real <code>@geltraxgt/restless-client</code> package in the browser ' +
              '(frames tapped via a WebSocket wrapper for the inspector).';
 } catch (err) {
   ClientImpl = RawClient;
-  modeNote = 'Built <code>@restless/client</code> bundle not importable (' +
+  modeNote = 'Built <code>@geltraxgt/restless-client</code> bundle not importable (' +
              escapeHtml(String(err.message ?? err)) +
              ') — speaking the raw SPEC.md protocol instead. Run <code>npm run build</code> and reload for the packaged client.';
 }
