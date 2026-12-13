@@ -71,17 +71,19 @@ edge publisher seq and server `rev` are still per-node clocks.
 
 | | | |
 |---|---|---|
-| ✅ Signed content-addressed snapshot chunks | ✅ ETag / 304 | ✅ Cache-Control + stale-while-revalidate |
+| ✅ Signed content-addressed snapshot chunks | ✅ ETag / 304 + br/gzip negotiation — 100-task snapshot 964 B br, revalidate 304 / 0 B ([bench/cdn-results.json](../bench/cdn-results.json)) | ✅ Cache-Control + stale-while-revalidate |
 | ✅ HMAC tamper verification | **EDGE** | ✅ Auto-publish public queries on every change |
 | ✅ Snapshot URL advertised in hello; boot + diff catchup — 12,326 B snapshot ~1 ms loopback origin, ETag revalidation 304 / 0 B | 🗺 Edge relay node, self-hostable | 🗺 Diff-chunk streaming from edge |
 
 Why it matters: sockets cannot be CDN-cached, so public queries
 compile to Git-style content-addressed chunks instead of pretending.
 This is the supporting invention for the place REST was right.
-Honest remnant: cold-cache edge boot on 2G (2,386 ms) still loses to
+Honest remnant: cold-cache edge boot on 2G (2,386 ms, measured before
+edge br/gzip negotiation landed) still loses to
 piggyback+compression — it wins when the snapshot is CDN/browser
-cached or rendered before the socket opens; multi-node edge
-publishing is last-writer-wins, uncoordinated.
+cached or rendered before the socket opens; the compressed cold-cache
+2G figure has not been re-measured, so no new number is claimed.
+Multi-node edge publishing is last-writer-wins, uncoordinated.
 
 ## 5. Blob — files without the pain ✅
 
@@ -111,7 +113,7 @@ our frontend never touches it. Bridge HTTP query/action measured
 
 | | | |
 |---|---|---|
-| ✅ 126 tests: unit + integration + conformance | ✅ Chaos tests: disconnect, duplicate, resume | ✅ Benchmark vs REST polling + full-payload |
+| ✅ 131 tests: unit + integration + conformance | ✅ Chaos tests: disconnect, duplicate, resume | ✅ Benchmark vs REST polling + full-payload |
 | ✅ Low-internet benchmark (2G/3G shaped) | **TRUST** | ✅ Losses published in README |
 | ✅ Debugging: `restless query/action/tail` curl-like CLI (127–138 ms incl. Node spawn; tail first frame 123 ms) + dev debug endpoint, frame log with tokens redacted | ✅ Fix programme done: issues #15–#20 closed, before/after benchmarks published | 🗺 Hosted frame-log inspector |
 
@@ -124,18 +126,23 @@ where Restless loses.
 | | | |
 |---|---|---|
 | ✅ Five-minute quickstart + live demo | ✅ Migrate-from-REST guide | ✅ MIT, fully open source, self-hostable |
-| ✅ CLI: init / dev / doctor / inspect / replay | **ADOPTION** | 🔧 Use it in a real app of ours |
-| 🗺 npm publish + versioning discipline | 🗺 Examples: chat, dashboard, collab | 🗺 Second implementation (Python server) |
+| ✅ CLI: init / dev / doctor / inspect / replay | **ADOPTION** | ✅ Use it in a real app of ours: [PulseBoard](https://github.com/GeltraxGT/pulseboard) — live board, persistence, CDN public snapshot, E2E notes |
+| 🔧 npm publish-ready: `@geltraxgt/restless-*`, tag release workflow, pack check, [RELEASING.md](../RELEASING.md) — first publish is the owner's step ([#29](https://github.com/GeltraxGT/restless/issues/29): npm org + `NPM_TOKEN` + tag), not done yet | 🗺 Examples: chat, dashboard, collab (PulseBoard covers the board case) | 🗺 Second implementation (Python server) |
 
 Why it matters: Torvalds built Git because Linux needed it. Restless
 earns its supporting tools the same way — by being used, then fixing
-what use reveals.
+what use reveals. PulseBoard is that use: its disadvantages list drove
+the persistence, cold-start, CDN-compression and vendored-refresh work,
+and it vendors the built packages (`npm run refresh-vendor`) until the
+first npm publish lets it switch to registry dependencies.
 
 ## Status, honestly
 
 - **Done:** core protocol, client, server, edge, blob, bridge, CLI,
   demo, benchmarks (loopback + low-internet + fixes before/after),
-  conformance/chaos tests — **126 tests**, main `7bbe7f4`.
+  conformance/chaos tests — **131 tests**. Edge snapshots negotiate
+  br/gzip (964 B br for a 100-task board, revalidate 304 / 0 B), and
+  PulseBoard runs on Restless as a real app.
 - **Fix programme complete (issues #15–#20 closed):** cold-start
   piggyback + HTTP bootstrap (2G first-visible 2,977 → 632 ms, beats
   polling's 2,299 ms), bulk coalescing/compression/snapshot
@@ -144,9 +151,15 @@ what use reveals.
   with diff catchup, multi-node stores/pubsub (7 ms cross-node
   fan-out; **live Redis UNVERIFIED**, adapter mock-tested), Bridge
   OpenAPI generation + CORS + webhook HMAC.
-- **In progress:** adoption — use it in a real app of ours.
-- **Roadmap:** binary frames, presence, blob GC/auth + S3, npm
-  publish, examples, second implementation, coordinated multi-node
+- **In progress:** adoption — packages are npm publish-ready
+  (`@geltraxgt/restless-*`, tag-triggered release workflow, pack check,
+  [RELEASING.md](../RELEASING.md)); the first publish itself remains
+  the owner's step ([#29](https://github.com/GeltraxGT/restless/issues/29):
+  create the npm `geltraxgt` org, add the `NPM_TOKEN` secret, push the
+  `v0.1.0` tag). Until then consumers vendor the build, as PulseBoard
+  does. Adoption stays 🔧 until the packages are actually on npm.
+- **Roadmap:** binary frames, presence, blob GC/auth + S3, more
+  examples, second implementation, coordinated multi-node
   edge publishing, per-subscription recompute scheduling.
 - **Remaining losses, stated:** piggyback alone loses slow-4G cold
   start to one polling GET (bootstrap wins, at more wire bytes);
