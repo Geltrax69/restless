@@ -1,0 +1,536 @@
+{
+  "generatedAt": "2026-12-13T11:14:07.481Z",
+  "node": "v24.22.1",
+  "method": {
+    "shaping": "Userspace per-reader TCP proxy: token-bucket bandwidth + RTT/2 fixed delay each direction on actual wire bytes. Not tc/netem.",
+    "limits": [
+      "No TCP congestion-control interaction, retransmission, jitter, or radio behaviour; real 2G/3G will differ, usually worse.",
+      "Packet drop modelled as connection severing (resume/reconnect test), not per-packet loss.",
+      "Writer unshaped; each reader gets the full profile bandwidth (per-client link, not shared cell).",
+      "No TLS, no compression. Wire bytes include HTTP/WS framing; payload bytes also reported.",
+      "Single run per profile/transport; treat small differences as noise, order-of-magnitude gaps as signal."
+    ],
+    "workload": {
+      "tasks": 100,
+      "readers": 5,
+      "mutations": 20,
+      "intervalMs": 800,
+      "pollIntervalMs": 500
+    }
+  },
+  "profiles": {
+    "2g": {
+      "kbps": 50,
+      "rttMs": 300,
+      "killEveryMs": null,
+      "transports": {
+        "restless": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 2977,
+            "p95": 2978,
+            "mean": 2976.8
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 180,
+              "p95": 184,
+              "mean": 180
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 180,
+              "p95": 184,
+              "mean": 180
+            },
+            "drainAfterLastMutationMs": 803,
+            "wireBytesDownAllReaders": 14840,
+            "wireBytesPerMutationPerReader": 148.4,
+            "payloadBytesPerMutationPerReader": 144.4
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 0
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 917,
+            "reader0WireBytesDown": 971
+          }
+        },
+        "rest-polling": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 2316,
+            "p95": 2317,
+            "mean": 2316
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 3563,
+              "p95": 4781,
+              "mean": 3552
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 3563,
+              "p95": 4781,
+              "mean": 3552
+            },
+            "drainAfterLastMutationMs": 4313,
+            "wireBytesDownAllReaders": 429650,
+            "wireBytesPerMutationPerReader": 4296.5,
+            "payloadBytesPerMutationPerReader": 4234.9
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 61375
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 2802,
+            "reader0WireBytesDown": 12276
+          }
+        },
+        "rest-ws-full": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 2303,
+            "p95": 2304,
+            "mean": 2303.2
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 13474,
+              "p95": 23716,
+              "mean": 12905.3
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 13474,
+              "p95": 23716,
+              "mean": 12905.3
+            },
+            "drainAfterLastMutationMs": 23721,
+            "wireBytesDownAllReaders": 1212755,
+            "wireBytesPerMutationPerReader": 12127.6,
+            "payloadBytesPerMutationPerReader": 12123.6
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 0
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 2394,
+            "reader0WireBytesDown": 12257
+          }
+        }
+      },
+      "restlessOfflineQueue": {
+        "queuedActions": 10,
+        "outboxSizeWhileOffline": 10,
+        "flushToAllAckedMs": 2026,
+        "flushToVisibleMs": 2026,
+        "wireBytesDuringFlush": 3865
+      }
+    },
+    "3g": {
+      "kbps": 400,
+      "rttMs": 150,
+      "killEveryMs": null,
+      "transports": {
+        "restless": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 717,
+            "p95": 719,
+            "mean": 717.2
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 85,
+              "p95": 88,
+              "mean": 84.7
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 85,
+              "p95": 88,
+              "mean": 84.7
+            },
+            "drainAfterLastMutationMs": 802,
+            "wireBytesDownAllReaders": 14940,
+            "wireBytesPerMutationPerReader": 149.4,
+            "payloadBytesPerMutationPerReader": 145.4
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 0
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 418,
+            "reader0WireBytesDown": 976
+          }
+        },
+        "rest-polling": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 403,
+            "p95": 403,
+            "mean": 403
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 865,
+              "p95": 1191,
+              "mean": 796.4
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 865,
+              "p95": 1191,
+              "mean": 796.4
+            },
+            "drainAfterLastMutationMs": 966,
+            "wireBytesDownAllReaders": 1104805,
+            "wireBytesPerMutationPerReader": 11048.1,
+            "payloadBytesPerMutationPerReader": 10889.7
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 245500
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 903,
+            "reader0WireBytesDown": 12276
+          }
+        },
+        "rest-ws-full": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 403,
+            "p95": 403,
+            "mean": 403
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 323,
+              "p95": 325,
+              "mean": 322.4
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 323,
+              "p95": 325,
+              "mean": 322.4
+            },
+            "drainAfterLastMutationMs": 802,
+            "wireBytesDownAllReaders": 1212755,
+            "wireBytesPerMutationPerReader": 12127.6,
+            "payloadBytesPerMutationPerReader": 12123.6
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 0
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 502,
+            "reader0WireBytesDown": 12257
+          }
+        }
+      },
+      "restlessOfflineQueue": {
+        "queuedActions": 10,
+        "outboxSizeWhileOffline": 10,
+        "flushToAllAckedMs": 1056,
+        "flushToVisibleMs": 1056,
+        "wireBytesDuringFlush": 3865
+      }
+    },
+    "slow-4g": {
+      "kbps": 1600,
+      "rttMs": 80,
+      "killEveryMs": null,
+      "transports": {
+        "restless": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 311,
+            "p95": 311,
+            "mean": 310.6
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 46,
+              "p95": 49,
+              "mean": 46.1
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 46,
+              "p95": 49,
+              "mean": 46.1
+            },
+            "drainAfterLastMutationMs": 803,
+            "wireBytesDownAllReaders": 14940,
+            "wireBytesPerMutationPerReader": 149.4,
+            "payloadBytesPerMutationPerReader": 145.4
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 0
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 266,
+            "reader0WireBytesDown": 976
+          }
+        },
+        "rest-polling": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 145,
+            "p95": 145,
+            "mean": 145
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 476,
+              "p95": 673,
+              "mean": 416.6
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 476,
+              "p95": 673,
+              "mean": 416.6
+            },
+            "drainAfterLastMutationMs": 803,
+            "wireBytesDownAllReaders": 1534430,
+            "wireBytesPerMutationPerReader": 15344.3,
+            "payloadBytesPerMutationPerReader": 15124.3
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 306875
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 596,
+            "reader0WireBytesDown": 12276
+          }
+        },
+        "rest-ws-full": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 148,
+            "p95": 148,
+            "mean": 147.8
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 104,
+              "p95": 107,
+              "mean": 104.4
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 104,
+              "p95": 107,
+              "mean": 104.4
+            },
+            "drainAfterLastMutationMs": 802,
+            "wireBytesDownAllReaders": 1212755,
+            "wireBytesPerMutationPerReader": 12127.6,
+            "payloadBytesPerMutationPerReader": 12123.6
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 0
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 241,
+            "reader0WireBytesDown": 12257
+          }
+        }
+      },
+      "restlessOfflineQueue": {
+        "queuedActions": 10,
+        "outboxSizeWhileOffline": 10,
+        "flushToAllAckedMs": 807,
+        "flushToVisibleMs": 807,
+        "wireBytesDuringFlush": 3865
+      }
+    },
+    "3g-disconnects": {
+      "kbps": 400,
+      "rttMs": 150,
+      "killEveryMs": 4000,
+      "transports": {
+        "restless": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 714,
+            "p95": 715,
+            "mean": 713.4
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 84,
+              "p95": 503,
+              "mean": 144.9
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 84,
+              "p95": 503,
+              "mean": 144.9
+            },
+            "drainAfterLastMutationMs": 803,
+            "wireBytesDownAllReaders": 15740,
+            "wireBytesPerMutationPerReader": 157.4,
+            "payloadBytesPerMutationPerReader": 148.2
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 95
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 428,
+            "reader0WireBytesDown": 976
+          }
+        },
+        "rest-polling": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 404,
+            "p95": 404,
+            "mean": 404
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 891,
+              "p95": 1691,
+              "mean": 876.4
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 891,
+              "p95": 1691,
+              "mean": 876.4
+            },
+            "drainAfterLastMutationMs": 1676,
+            "wireBytesDownAllReaders": 1166179,
+            "wireBytesPerMutationPerReader": 11661.8,
+            "payloadBytesPerMutationPerReader": 11252.6
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 196400
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 905,
+            "reader0WireBytesDown": 12276
+          }
+        },
+        "rest-ws-full": {
+          "status": "ok",
+          "coldStartMs": {
+            "n": 5,
+            "median": 405,
+            "p95": 408,
+            "mean": 406.2
+          },
+          "main": {
+            "mutations": 20,
+            "intervalMs": 800,
+            "timeToVisibleMs": {
+              "n": 20,
+              "median": 323,
+              "p95": 692,
+              "mean": 376.8
+            },
+            "staleMs": {
+              "n": 20,
+              "median": 323,
+              "p95": 692,
+              "mean": 376.8
+            },
+            "drainAfterLastMutationMs": 802,
+            "wireBytesDownAllReaders": 1213142,
+            "wireBytesPerMutationPerReader": 12131.4,
+            "payloadBytesPerMutationPerReader": 12123.6
+          },
+          "idle": {
+            "durationMs": 3000,
+            "wireBytesDownAllReaders": 12256
+          },
+          "resume": {
+            "missedMutations": 5,
+            "recoveryMs": 506,
+            "reader0WireBytesDown": 12257
+          }
+        }
+      },
+      "restlessOfflineQueue": {
+        "queuedActions": 10,
+        "outboxSizeWhileOffline": 10,
+        "flushToAllAckedMs": 1055,
+        "flushToVisibleMs": 1055,
+        "wireBytesDuringFlush": 3865
+      }
+    }
+  },
+  "baselineOfflineAttempt": "failed (UND_ERR_SOCKET); no built-in queue/retry in baseline"
+}
