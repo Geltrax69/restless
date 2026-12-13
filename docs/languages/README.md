@@ -1,6 +1,8 @@
-# Restless in your language
+# Restless Protocol in your language
 
-Restless protocol v1 is JSON frames over one WebSocket ([SPEC.md](../../SPEC.md)).
+> **Restless Protocol by GeltraxGT.** Not affiliated with ReadMe's Restless (restless.ai).
+
+Restless Protocol v1 is JSON frames over one WebSocket ([SPEC.md](../../SPEC.md)).
 That is deliberate: any language with a WebSocket client and a JSON parser
 can speak it today, SDK or no SDK. This directory shows how, per language,
 with an honest line between **what exists today** and **what is roadmap**.
