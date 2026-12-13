@@ -8,7 +8,7 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
+    "build": "npm run build -w @restless/protocol && npm run build -w @restless/server && npm run build -w @restless/client && npm run build -w @restless/edge && npm run build -w @restless/blob && npm run build -w @restless/bridge && npm run build -w @restless/cli && npm run build -w @restless/demo",
     "test": "npm run build && npm run test --workspaces --if-present",
     "bench": "node bench/bench.mjs",
     "demo": "node apps/demo/dist/server.js"
