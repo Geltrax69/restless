@@ -196,3 +196,128 @@ test('unknown command and missing args exit 1; --version prints', async () => {
   assert.equal(v.code, 0);
   assert.match(v.stdout.trim(), /^\d+\.\d+\.\d+$/);
 });
+
+test('query/action/tail against the demo server (ws + http debug), log export + replay', async (t) => {
+  // dist/test/cli.test.js -> repo root is ../../../..
+  const repoRoot = join(pkgRoot, '..', '..');
+  const demoEntry = join(repoRoot, 'apps', 'demo', 'dist', 'server.js');
+  if (!existsSync(demoEntry)) { t.skip('demo not built (run npm run build at repo root)'); return; }
+
+  // Pick a free port, then hand it to the demo.
+  const { createServer } = await import('node:net');
+  const port = await new Promise<number>((resolvePromise) => {
+    const probe = createServer();
+    probe.listen(0, '127.0.0.1', () => {
+      const p = (probe.address() as any).port;
+      probe.close(() => resolvePromise(p));
+    });
+  });
+  const child = spawn(process.execPath, [demoEntry], {
+    env: { ...process.env, PORT: String(port), RESTLESS_DEBUG: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const wsUrl = `ws://127.0.0.1:${port}/restless`;
+  const httpUrl = `http://127.0.0.1:${port}`;
+  try {
+    await waitForOutput(child, /Restless demo:/);
+
+    // query over WS
+    let res = await runCli(['query', 'tasks', '--url', wsUrl, '--token', 'demo']);
+    assert.equal(res.code, 0, res.stderr);
+    const board = JSON.parse(res.stdout);
+    assert.ok(Array.isArray(board.tasks) && board.tasks.length >= 6);
+
+    // action over WS, then query sees it
+    res = await runCli(['action', 'create', '{"title":"cli test task"}', '--url', wsUrl, '--token', 'demo']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).task.title, 'cli test task');
+
+    // query + action over the HTTP debug endpoint
+    res = await runCli(['query', 'tasks', '--url', httpUrl, '--json']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.ok(JSON.parse(res.stdout).data.tasks.some((x: any) => x.title === 'cli test task'));
+    res = await runCli(['action', 'create', '--args', '{"title":"via debug http"}', '--url', httpUrl]);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).task.title, 'via debug http');
+
+    // tail: snapshot, then a diff caused by a concurrent action; --log exports JSONL
+    const tmp = mkdtempSync(join(tmpdir(), 'restless-tail-'));
+    const logFile = join(tmp, 'frames.jsonl');
+    const tailPromise = runCli([
+      'tail', 'tasks', '--url', wsUrl, '--token', 'demo',
+      '--count', '2', '--timeout', '10000', '--log', logFile,
+    ]);
+    await new Promise((r) => setTimeout(r, 700));
+    const act = await runCli(['action', 'create', '{"title":"tail diff task"}', '--url', wsUrl, '--token', 'demo']);
+    assert.equal(act.code, 0, act.stderr);
+    const tail = await tailPromise;
+    assert.equal(tail.code, 0, tail.stdout + tail.stderr);
+    assert.match(tail.stdout, /snapshot tasks seq=\d+/);
+    assert.match(tail.stdout, /diff tasks seq=\d+/);
+    assert.match(tail.stdout, /[~+] tasks\[\d+\]/, 'pretty diff line');
+
+    // Exported log: wrappers, token redacted, inspect + replay understand it.
+    const logText = readFileSync(logFile, 'utf8');
+    assert.ok(!logText.includes('"demo"'), 'hello token redacted in log');
+    const entries = logText.trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(entries.every((e: any) => e.frame && (e.dir === 'in' || e.dir === 'out')));
+    const inspected = await runCli(['inspect', logFile]);
+    assert.equal(inspected.code, 0, inspected.stderr);
+    assert.match(inspected.stdout, /snapshot/);
+    assert.match(inspected.stdout, / {4}[~+] tasks\[/, 'inspect expands diffs');
+
+    const replayed = await runCli(['replay', logFile, wsUrl, '--token', 'demo', '--timeout', '500']);
+    assert.equal(replayed.code, 0, replayed.stdout + replayed.stderr);
+    assert.match(replayed.stdout, /<- welcome/);
+    assert.match(replayed.stdout, /<- snapshot/);
+
+    // Errors: wrong token, unknown query, bad args JSON, http tail.
+    res = await runCli(['query', 'tasks', '--url', wsUrl, '--token', 'wrong']);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /unauthorized/);
+    res = await runCli(['query', 'nope', '--url', wsUrl, '--token', 'demo']);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /not_found/);
+    res = await runCli(['action', 'create', 'not-json', '--url', wsUrl, '--token', 'demo']);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /not valid JSON/);
+    res = await runCli(['tail', 'tasks', '--url', httpUrl]);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /ws:\/\//);
+    res = await runCli(['query', 'nope', '--url', httpUrl]);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /not_found/);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((r) => child.on('exit', r));
+  }
+});
+
+test('inspect pretty-prints diff ops (set/delete/splice) and unwraps log wrappers', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'restless-pretty-'));
+  const log = join(tmp, 'frames.jsonl');
+  writeFileSync(log, [
+    JSON.stringify({ ts: 1, dir: 'out', frame: { type: 'hello', protocol: 1, token: '[redacted]' } }),
+    JSON.stringify({
+      ts: 2, dir: 'in',
+      frame: {
+        type: 'diff', id: 'a', seq: 3,
+        patch: [
+          { op: 'set', path: ['tasks', 0, 'done'], value: true },
+          { op: 'delete', path: ['tasks', 1] },
+          { op: 'splice', path: ['tasks'], index: 2, deleteCount: 0, items: [{ id: 't9' }] },
+          { op: 'splice', path: ['tasks'], index: 0, deleteCount: 1, items: [] },
+          { op: 'set', path: [], value: { fresh: true } },
+        ],
+      },
+    }),
+  ].join('\n'));
+  const res = await runCli(['inspect', log]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /~ tasks\[0\]\.done = true/);
+  assert.match(res.stdout, /- tasks\[1\]/);
+  assert.match(res.stdout, /\+ tasks\[2\] \+= \[\{"id":"t9"\}\]/);
+  assert.match(res.stdout, /- tasks\[0\] \(-1 item\)/);
+  assert.match(res.stdout, /~ \$ = \{"fresh":true\}/);
+  assert.match(res.stdout, /2 frame\(s\) hello=1 diff=1/);
+});

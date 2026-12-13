@@ -26,22 +26,10 @@
  *   after `coalesceMaxMs`. Never an unbounded queue. Sockets past
  *   the hard cap (default 16 MiB) are closed (1013); the session is
  *   retained so the client can resume.
- * - Edge auto-publish (fix 4): live queries registered
- *   `{ public: true }` are republished to the configured edge hook on
- *   every change (action, publish(), subscribe, publishEdge()), each
- *   with a server-global publisher `seq`. The welcome frame advertises
- *   the edge snapshot URL template (`edgeSnapshotUrl`, additive), and
- *   a subscribe carrying `bootSeq` is answered with a diff from the
- *   booted snapshot state when the server still holds it, instead of
- *   a full snapshot. Public data is computed with
- *   `ctx = { user: null, sessionId: "edge" }`: a public query must
- *   return the same value for everyone — never mark per-user data
- *   public. If `authorize` rejects the anonymous ctx, nothing is
- *   published to the edge for that variant.
  */
 
-import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
-import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   PROTOCOL_VERSION,
@@ -75,46 +63,41 @@ export type AuthorizeFn = (
 
 export interface HandlerOptions {
   authorize?: AuthorizeFn;
+  /** Human description, surfaced by registry() / bridge OpenAPI generation. */
+  description?: string;
+  /** JSON Schema for args (opaque here; used by bridge OpenAPI generation). */
+  inputSchema?: Record<string, unknown>;
+  /** JSON Schema for the result/data (opaque here; bridge OpenAPI). */
+  outputSchema?: Record<string, unknown>;
+}
+
+/** One registered live query / action, as exposed by `server.registry()`. */
+export interface RegistryEntryInfo {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+}
+
+export interface DebugOptions {
+  /** Mount path. Default "/__restless/debug". */
+  path?: string;
   /**
-   * Public query (fix 4): auto-publish every change to the edge hook
-   * (see RestlessServerOptions.edge) as a signed snapshot chunk, and
-   * allow clients to boot from that snapshot + diff-catch-up by seq.
-   * The value must be identical for every viewer; it is computed with
-   * an anonymous ctx for the edge. Never set this on per-user data.
+   * When set, every debug request must send it as
+   * `x-restless-debug-token: <token>` (or `Authorization: Bearer <token>`).
+   * Strongly recommended even in dev if the port is reachable by others.
    */
-  public?: boolean;
-  /** Args variants to seed/track for edge publishing before any
-   * subscriber arrives, e.g. `[{}]` or `[{ board: 1 }, { board: 2 }]`.
-   * Variants are also learned from subscriptions and publishEdge(). */
-  publicArgs?: unknown[];
+  token?: string;
+  /** `ctx.user` for debug query/action calls. Default null. */
+  user?: unknown;
 }
 
-/**
- * Edge auto-publish hook (structural; `@restless/edge`'s
- * `createEdgeAutoPublisher(edge, { baseUrl })` satisfies it, so the
- * server needs no runtime dependency on the edge package).
- */
-export interface EdgePublishHook {
-  publish(
-    query: string,
-    args: unknown,
-    data: unknown,
-    opts: { seq: number },
-  ): { hash: string; url: string } | Promise<{ hash: string; url: string }>;
-  /** Snapshot URL template advertised in welcome.edgeSnapshotUrl,
-   * e.g. "https://cdn.example/edge/latest/{query}?args={args}". */
-  snapshotUrlTemplate?: string;
-}
-
-/** Current edge state of one public query+args variant. */
-export interface EdgeSnapshotInfo {
-  query: string;
-  args: unknown;
-  /** Publisher seq of the latest published state. */
-  seq: number;
-  hash?: string;
-  url?: string;
-  data: unknown;
+/** One recorded frame. `hello.token` is redacted before recording. */
+export interface FrameLogEntry {
+  ts: number;
+  dir: "in" | "out";
+  sessionId?: string;
+  frame: Record<string, unknown>;
 }
 
 export type LiveFn = (args: never, ctx: HandlerContext) => unknown;
@@ -137,13 +120,21 @@ export interface RestlessServerOptions {
   coalesceMaxMs?: number;
   /** Default upgrade path for attach()/listen(). Default "/restless". */
   path?: string;
-  /** Edge auto-publish hook for `{ public: true }` live queries. */
-  edge?: EdgePublishHook;
-  /** Override the snapshot URL template advertised in the welcome
-   * frame (defaults to the hook's snapshotUrlTemplate). */
-  edgeSnapshotUrl?: string;
-  /** Boot states kept per public variant for diff catchup. Default 100. */
-  edgeHistorySize?: number;
+  /**
+   * DEV-ONLY HTTP debug endpoint (off by default — never enable in
+   * production: it runs queries/actions over plain HTTP and exports the
+   * frame log). `true` mounts it at `/__restless/debug` in listen();
+   * with attach(), mount `server.debugHandler()` on your http server.
+   * Enabling it logs a loud warning and turns on frame recording.
+   */
+  debug?: boolean | DebugOptions;
+  /**
+   * Record frames (bounded ring, hello tokens redacted) for
+   * frameLog()/exportFrameLog() without the debug endpoint.
+   * `true` = 1000 entries, or pass a capacity. Default off unless
+   * `debug` is enabled.
+   */
+  frameLog?: boolean | number;
 }
 
 interface Subscription {
@@ -178,33 +169,9 @@ interface Session {
 interface Handler {
   fn: (args: unknown, ctx: HandlerContext) => unknown;
   authorize?: AuthorizeFn;
-  public?: boolean;
-}
-
-interface PublicVariant {
-  query: string;
-  args: unknown;
-  /** Latest published state; undefined until first publish. */
-  data: unknown;
-  hasData: boolean;
-  seq: number;
-  hash?: string;
-  url?: string;
-  /** seq -> state, bounded, for bootSeq diff catchup. */
-  history: Map<number, unknown>;
-  /** Serialises refreshes of this variant. */
-  chain: Promise<unknown>;
-}
-
-/** Stable key for query+args (sorted object keys, JSON values only). */
-function variantKey(query: string, args: unknown): string {
-  const encode = (v: unknown): string => {
-    if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
-    if (Array.isArray(v)) return `[${v.map(encode).join(",")}]`;
-    const keys = Object.keys(v as Record<string, unknown>).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${encode((v as Record<string, unknown>)[k])}`).join(",")}}`;
-  };
-  return `${query}\n${encode(args ?? {})}`;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
 }
 
 interface IdempotencyEntry {
@@ -233,13 +200,10 @@ export class RestlessServer {
   private readonly hardBackpressureBytes: number;
   private readonly coalesceMaxMs: number;
   private readonly defaultPath: string;
-  private readonly edgeHook?: EdgePublishHook;
-  private readonly edgeSnapshotUrlTemplate?: string;
-  private readonly edgeHistorySize: number;
-  private publicVariants = new Map<string, PublicVariant>();
-  private edgeSeqCounter = 0;
-  /** Last auto-publish failure (auto paths never break actions). */
-  lastEdgeError: unknown = null;
+  private readonly debugOpts: DebugOptions | null;
+  private readonly frameLogCapacity: number;
+  private frameLogEntries: FrameLogEntry[] = [];
+  private readonly startedAt = Date.now();
 
   constructor(options: RestlessServerOptions = {}) {
     this.authFn = options.auth;
@@ -250,37 +214,37 @@ export class RestlessServer {
     this.hardBackpressureBytes = options.hardBackpressureBytes ?? 16 * 1024 * 1024;
     this.coalesceMaxMs = options.coalesceMaxMs ?? 1000;
     this.defaultPath = options.path ?? DEFAULT_PATH;
-    this.edgeHook = options.edge;
-    this.edgeSnapshotUrlTemplate =
-      options.edgeSnapshotUrl ?? options.edge?.snapshotUrlTemplate;
-    this.edgeHistorySize = options.edgeHistorySize ?? 100;
+    this.debugOpts = options.debug
+      ? (options.debug === true ? {} : options.debug)
+      : null;
+    this.frameLogCapacity =
+      typeof options.frameLog === "number" ? Math.max(0, options.frameLog)
+      : options.frameLog === true || this.debugOpts ? 1000
+      : 0;
+    if (this.debugOpts) {
+      const path = this.debugOpts.path ?? "/__restless/debug";
+      // Loud on purpose: this endpoint bypasses the WS auth handshake
+      // shape (authorize still runs, with ctx.user = debug user/null).
+      console.warn(
+        `\n⚠⚠⚠ RESTLESS DEBUG ENDPOINT ENABLED at ${path} ⚠⚠⚠\n` +
+        "⚠ DEV ONLY: queries/actions run over plain HTTP and the frame log\n" +
+        "⚠ is exportable. NEVER enable this in production" +
+        (this.debugOpts.token ? " (token required).\n" : " — and no debug token is set!\n"),
+      );
+    }
   }
 
   /* ---------------- registration ---------------- */
 
   live<A = never>(name: string, fn: (args: A, ctx: HandlerContext) => unknown, opts: HandlerOptions = {}): this {
     if (this.liveHandlers.has(name)) throw new Error(`live query "${name}" already registered`);
-    this.liveHandlers.set(name, {
-      fn: fn as Handler["fn"],
-      authorize: opts.authorize,
-      public: opts.public === true,
-    });
-    if (opts.public && opts.publicArgs) {
-      for (const args of opts.publicArgs) {
-        // Seed the edge before any subscriber arrives. Fire-and-forget
-        // here (registration is sync); publishEdge() is the awaitable,
-        // error-surfacing form.
-        void this.refreshPublicVariant(name, args ?? {}).catch((e) => {
-          this.lastEdgeError = e;
-        });
-      }
-    }
+    this.liveHandlers.set(name, { fn: fn as Handler["fn"], authorize: opts.authorize, description: opts.description, inputSchema: opts.inputSchema, outputSchema: opts.outputSchema });
     return this;
   }
 
   action<A = never>(name: string, fn: (args: A, ctx: HandlerContext) => unknown, opts: HandlerOptions = {}): this {
     if (this.actionHandlers.has(name)) throw new Error(`action "${name}" already registered`);
-    this.actionHandlers.set(name, { fn: fn as Handler["fn"], authorize: opts.authorize });
+    this.actionHandlers.set(name, { fn: fn as Handler["fn"], authorize: opts.authorize, description: opts.description, inputSchema: opts.inputSchema, outputSchema: opts.outputSchema });
     return this;
   }
 
@@ -295,6 +259,141 @@ export class RestlessServer {
   }
   actionNames(): string[] {
     return [...this.actionHandlers.keys()];
+  }
+
+  /** Live/action registry with optional schemas — feeds bridge OpenAPI generation. */
+  registry(): { live: RegistryEntryInfo[]; actions: RegistryEntryInfo[] } {
+    const info = (handlers: Map<string, Handler>): RegistryEntryInfo[] =>
+      [...handlers.entries()].map(([name, h]) => ({
+        name,
+        ...(h.description !== undefined ? { description: h.description } : {}),
+        ...(h.inputSchema !== undefined ? { inputSchema: h.inputSchema } : {}),
+        ...(h.outputSchema !== undefined ? { outputSchema: h.outputSchema } : {}),
+      }));
+    return { live: info(this.liveHandlers), actions: info(this.actionHandlers) };
+  }
+
+  /* ---------------- frame log (dev) ---------------- */
+
+  /** Recorded frames, oldest first. Empty unless debug/frameLog enabled. */
+  frameLog(): FrameLogEntry[] {
+    return clone(this.frameLogEntries);
+  }
+
+  /** Frame log as JSONL (one `{ts,dir,sessionId?,frame}` per line) — replayable by `restless replay`. */
+  exportFrameLog(): string {
+    return this.frameLogEntries.map((e) => JSON.stringify(e)).join("\n") +
+      (this.frameLogEntries.length ? "\n" : "");
+  }
+
+  clearFrameLog(): void {
+    this.frameLogEntries = [];
+  }
+
+  private recordFrame(dir: "in" | "out", frame: unknown, sessionId?: string): void {
+    if (this.frameLogCapacity <= 0) return;
+    const copy = clone(frame) as Record<string, unknown>;
+    if (copy && typeof copy === "object" && "token" in copy) copy.token = "[redacted]";
+    this.frameLogEntries.push({ ts: Date.now(), dir, ...(sessionId ? { sessionId } : {}), frame: copy });
+    while (this.frameLogEntries.length > this.frameLogCapacity) this.frameLogEntries.shift();
+  }
+
+  /* ---------------- debug HTTP endpoint (dev only) ---------------- */
+
+  /**
+   * HTTP handler for the debug endpoint, for use with attach():
+   * `if (await server.debugHandler()(req, res)) return;` — returns true
+   * when the request was a debug route. Always false (404s nothing)
+   * when debug is not enabled. listen() mounts it automatically.
+   */
+  debugHandler(): (req: IncomingMessage, res: ServerResponse) => Promise<boolean> {
+    return async (req, res) => {
+      if (!this.debugOpts) return false;
+      const base = (this.debugOpts.path ?? "/__restless/debug").replace(/\/$/, "");
+      let url: URL;
+      try { url = new URL(req.url ?? "/", "http://localhost"); } catch { return false; }
+      if (url.pathname !== base && !url.pathname.startsWith(base + "/")) return false;
+      await this.handleDebug(req, res, url, base);
+      return true;
+    };
+  }
+
+  private async handleDebug(req: IncomingMessage, res: ServerResponse, url: URL, base: string): Promise<void> {
+    const send = (status: number, body: unknown, type = "application/json") => {
+      res.writeHead(status, { "content-type": type, "cache-control": "no-store" });
+      res.end(type === "application/json" ? JSON.stringify(body) : String(body));
+    };
+    const fail = (status: number, code: string, message: string) =>
+      send(status, { error: { code, message, status } });
+    try {
+      const token = this.debugOpts?.token;
+      if (token) {
+        const presented = req.headers["x-restless-debug-token"] ??
+          (typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
+            ? req.headers.authorization.slice(7) : undefined);
+        const ok = typeof presented === "string" &&
+          Buffer.from(presented).length === Buffer.from(token).length &&
+          timingSafeEqual(Buffer.from(presented), Buffer.from(token));
+        if (!ok) return fail(401, "unauthorized", "missing or invalid debug token");
+      }
+      const rest = url.pathname.slice(base.length).split("/").filter(Boolean).map(decodeURIComponent);
+      const method = req.method ?? "GET";
+      const ctx: HandlerContext = { user: this.debugOpts?.user ?? null, sessionId: "debug" };
+
+      if (rest.length === 0 && method === "GET") {
+        const reg = this.registry();
+        return send(200, {
+          ok: true, debug: true, protocol: PROTOCOL_VERSION,
+          uptimeMs: Date.now() - this.startedAt,
+          sessions: this.sessions.size,
+          live: reg.live, actions: reg.actions,
+          frameLogEntries: this.frameLogEntries.length,
+          routes: [
+            `GET ${base}`, `GET ${base}/queries/:name?args=<json>`,
+            `POST ${base}/actions/:name`, `GET ${base}/frames`,
+          ],
+        });
+      }
+      if (rest.length === 1 && rest[0] === "frames" && method === "GET") {
+        return send(200, this.exportFrameLog(), "application/x-ndjson");
+      }
+      if (rest.length === 2 && rest[0] === "queries") {
+        if (method !== "GET") return fail(405, "method_not_allowed", "queries require GET");
+        let args: unknown = {};
+        const raw = url.searchParams.get("args");
+        if (raw !== null) {
+          try { args = JSON.parse(raw); } catch { return fail(400, "bad_request", "?args= must be valid JSON"); }
+        }
+        return send(200, { data: await this.query(rest[1], args, ctx) });
+      }
+      if (rest.length === 2 && rest[0] === "actions") {
+        if (method !== "POST") return fail(405, "method_not_allowed", "actions require POST");
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const chunk of req) {
+          total += (chunk as Buffer).length;
+          if (total > 1024 * 1024) return fail(413, "payload_too_large", "body exceeds 1 MiB");
+          chunks.push(chunk as Buffer);
+        }
+        let body: unknown = {};
+        const text = Buffer.concat(chunks).toString("utf8");
+        if (text) {
+          try { body = JSON.parse(text); } catch { return fail(400, "bad_request", "body is not valid JSON"); }
+        }
+        // Accept {args, idempotencyKey} or bare args.
+        const wrapped = body && typeof body === "object" && "args" in (body as object);
+        const args = wrapped ? (body as { args: unknown }).args : body;
+        const idem = wrapped ? (body as { idempotencyKey?: string }).idempotencyKey : undefined;
+        return send(200, { data: await this.act(rest[1], args ?? {}, ctx, idem) });
+      }
+      return fail(404, "not_found", `no such debug route: ${method} ${url.pathname}`);
+    } catch (e) {
+      if (e instanceof RestlessError) {
+        const status = { unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400, conflict: 409, version: 400, internal: 500 }[e.code] ?? 500;
+        return fail(status, e.code, e.message);
+      }
+      return fail(500, "internal", e instanceof Error ? e.message : "internal error");
+    }
   }
 
   /* ---------------- programmatic access (bridge etc.) ---------------- */
@@ -348,115 +447,7 @@ export class RestlessServer {
         jobs.push(this.recompute(session, sub));
       }
     }
-    // Edge auto-publish (fix 4): known public variants refresh even
-    // with zero subscribers, so the CDN copy never goes stale behind
-    // an action/publish. Failures are recorded, never thrown into
-    // the action path.
-    const edgeJobs: Promise<unknown>[] = [];
-    if (query !== undefined && args !== undefined && this.liveHandlers.get(query)?.public) {
-      edgeJobs.push(this.refreshPublicVariant(query, args));
-    } else {
-      for (const variant of this.publicVariants.values()) {
-        if (query !== undefined && variant.query !== query) continue;
-        if (args !== undefined && !deepEqual(variant.args, args)) continue;
-        edgeJobs.push(this.refreshPublicVariant(variant.query, variant.args));
-      }
-    }
-    await Promise.all([
-      ...jobs,
-      ...edgeJobs.map((j) =>
-        j.catch((e) => {
-          this.lastEdgeError = e;
-        }),
-      ),
-    ]);
-  }
-
-  /* ---------------- edge auto-publish (fix 4) ---------------- */
-
-  /**
-   * Publish one public variant to the edge now (registering it if
-   * new) and return its snapshot info. Unlike the automatic paths,
-   * errors surface to the caller. Returns undefined when the query
-   * is not public or anonymous authorize rejects it.
-   */
-  async publishEdge(query: string, args: unknown = {}): Promise<EdgeSnapshotInfo | undefined> {
-    return this.refreshPublicVariant(query, args ?? {});
-  }
-
-  /** Latest edge snapshot info for a variant, if published. */
-  edgeSnapshot(query: string, args: unknown = {}): EdgeSnapshotInfo | undefined {
-    const variant = this.publicVariants.get(variantKey(query, args ?? {}));
-    if (!variant || !variant.hasData) return undefined;
-    return {
-      query: variant.query,
-      args: clone(variant.args),
-      seq: variant.seq,
-      ...(variant.hash !== undefined ? { hash: variant.hash } : {}),
-      ...(variant.url !== undefined ? { url: variant.url } : {}),
-      data: clone(variant.data),
-    };
-  }
-
-  private refreshPublicVariant(
-    query: string,
-    args: unknown,
-  ): Promise<EdgeSnapshotInfo | undefined> {
-    const handler = this.liveHandlers.get(query);
-    if (!handler?.public) return Promise.resolve(undefined);
-    const key = variantKey(query, args ?? {});
-    let variant = this.publicVariants.get(key);
-    if (!variant) {
-      variant = {
-        query,
-        args: clone(args ?? {}),
-        data: undefined,
-        hasData: false,
-        seq: 0,
-        history: new Map(),
-        chain: Promise.resolve(),
-      };
-      this.publicVariants.set(key, variant);
-    }
-    const run = async (): Promise<EdgeSnapshotInfo | undefined> => {
-      const ctx: HandlerContext = { user: null, sessionId: "edge" };
-      if (handler.authorize) {
-        let ok = false;
-        try {
-          ok = await handler.authorize(ctx, clone(variant.args));
-        } catch {
-          ok = false;
-        }
-        if (!ok) return undefined; // not actually public; publish nothing
-      }
-      const data = clone((await handler.fn(clone(variant.args), ctx)) ?? null);
-      if (variant.hasData && deepEqual(variant.data, data)) {
-        return this.edgeSnapshot(query, variant.args);
-      }
-      const seq = ++this.edgeSeqCounter;
-      let hash: string | undefined;
-      let url: string | undefined;
-      if (this.edgeHook) {
-        const published = await this.edgeHook.publish(query, clone(variant.args), clone(data), { seq });
-        hash = published.hash;
-        url = published.url;
-      }
-      variant.data = data;
-      variant.hasData = true;
-      variant.seq = seq;
-      variant.hash = hash;
-      variant.url = url;
-      variant.history.set(seq, clone(data));
-      while (variant.history.size > this.edgeHistorySize) {
-        const oldest = variant.history.keys().next().value as number;
-        variant.history.delete(oldest);
-      }
-      return this.edgeSnapshot(query, variant.args);
-    };
-    const result = variant.chain.then(run, run);
-    // Keep the chain alive without leaking rejections into it.
-    variant.chain = result.catch(() => undefined);
-    return result;
+    await Promise.all(jobs);
   }
 
   private recompute(session: Session, sub: Subscription): Promise<void> {
@@ -578,7 +569,9 @@ export class RestlessServer {
 
   /** Start a standalone http+WS server. Port 0 picks a free port. */
   async listen(port: number, host?: string): Promise<{ port: number; close: () => Promise<void> }> {
-    const httpServer = createServer((_req, res) => {
+    const debug = this.debugHandler();
+    const httpServer = createServer(async (req, res) => {
+      if (await debug(req, res)) return; // dev-only; no-op when disabled
       res.writeHead(404, { "content-type": "text/plain" });
       res.end("restless: websocket endpoint is " + this.defaultPath + "\n");
     });
@@ -629,6 +622,7 @@ export class RestlessServer {
         let frame: ClientFrame;
         try {
           frame = parseClientFrame(JSON.parse(raw.toString()));
+          this.recordFrame("in", frame, session?.id);
         } catch (e) {
           this.sendSocketError(socket, undefined, e);
           return;
@@ -743,16 +737,14 @@ export class RestlessServer {
       sessionId: session.id,
       seq: session.seq,
       resumed,
-      // Additive (fix 4): advertise where public snapshots live.
-      ...(this.edgeSnapshotUrlTemplate !== undefined
-        ? { edgeSnapshotUrl: this.edgeSnapshotUrlTemplate }
-        : {}),
     };
+    this.recordFrame("out", welcome, session.id);
     socket.send(JSON.stringify(welcome));
 
     if (resumed && typeof frame.lastSeq === "number") {
       for (const buffered of session.buffer) {
         if ((buffered as { seq: number }).seq > (frame.lastSeq as number)) {
+          this.recordFrame("out", buffered, session.id);
           socket.send(JSON.stringify(buffered));
         }
       }
@@ -772,16 +764,6 @@ export class RestlessServer {
         const ctx = { user: session.user, sessionId: session.id };
         await this.checkAuthorize(handler, ctx, frame.args);
         const data = clone((await handler.fn(clone(frame.args ?? {}), ctx)) ?? null);
-        // Fix 4: a public subscription learns/refreshes its edge
-        // variant (so the CDN copy is current and boot history covers
-        // this state). Auto-publish failure never blocks subscribing.
-        if (handler.public) {
-          try {
-            await this.refreshPublicVariant(frame.query, frame.args ?? {});
-          } catch (e) {
-            this.lastEdgeError = e;
-          }
-        }
         const sub: Subscription = {
           id: frame.id,
           query: frame.query,
@@ -796,25 +778,6 @@ export class RestlessServer {
           chain: Promise.resolve(),
         };
         session.subscriptions.set(frame.id, sub);
-        // Fix 4 boot catchup: the client already holds the edge
-        // snapshot at bootSeq; if that state is still in history,
-        // answer with the exact diff to current instead of a full
-        // snapshot (empty patch when already current).
-        const variant =
-          handler.public && frame.bootSeq !== undefined
-            ? this.publicVariants.get(variantKey(frame.query, frame.args ?? {}))
-            : undefined;
-        if (variant && frame.bootSeq !== undefined && variant.history.has(frame.bootSeq)) {
-          const frameOut: DiffFrame = {
-            type: "diff",
-            id: frame.id,
-            seq: ++session.seq,
-            patch: diff(clone(variant.history.get(frame.bootSeq)), clone(data)),
-          };
-          this.bufferFrame(session, frameOut);
-          this.sendRaw(session, frameOut);
-          return;
-        }
         const snapshot: SnapshotFrame = {
           type: "snapshot",
           id: frame.id,
@@ -928,6 +891,7 @@ export class RestlessServer {
   }
 
   private sendRaw(session: Session, frame: ServerFrame): void {
+    this.recordFrame("out", frame, session.id);
     const socket = session.socket;
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify(frame));
@@ -949,6 +913,7 @@ export class RestlessServer {
       e instanceof RestlessError
         ? { type: "error", ...(id !== undefined ? { id } : {}), code: e.code, message: e.message }
         : { type: "error", ...(id !== undefined ? { id } : {}), code: "internal", message: e instanceof Error ? e.message : "internal error" };
+    this.recordFrame("out", frame);
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
   }
 

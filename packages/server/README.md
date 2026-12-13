@@ -42,21 +42,22 @@ Built in:
   (1013) and the session retained for resume. No unbounded queues.
 - **Programmatic access** (for bridges): `server.query(name, args, ctx)`,
   `server.runAction(name, args, ctx, idempotencyKey?)` (publishes
-  diffs), `hasLive/hasAction/liveNames/actionNames`. Authorize is
-  still enforced. Handler ctx is `{ user, sessionId }`.
+  diffs), `hasLive/hasAction/liveNames/actionNames`, and
+  `registry()` (names + optional handler
+  `description`/`inputSchema`/`outputSchema`, for bridge OpenAPI
+  generation). Authorize is still enforced. Handler ctx is
+  `{ user, sessionId }`.
+- **Dev debug endpoint (off by default)** — `debug: true | { token?, user?, path? }`
+  mounts `/__restless/debug` in `listen()` (with `attach()`, mount
+  `server.debugHandler()` yourself): index of live/actions, HTTP
+  query/action, and frame-log export (`GET …/frames`, JSONL).
+  Enabling it logs a loud warning; never enable it in production.
+  Frame recording (bounded ring, hello tokens redacted) is on with
+  `debug`, or alone via `frameLog: true | capacity`;
+  `frameLog()` / `exportFrameLog()` / `clearFrameLog()` read it.
+  Pairs with `restless query|action|tail|inspect|replay`.
 
-Multi-node (opt-in): pass shared `stores` — session, idempotency
-and pubsub interfaces in `@restless/server/stores`, in-memory
-implementations via `createMemoryStores()`, Redis via
-`createRedisStores()` in `@restless/server/redis` (ioredis is an
-optional peer, dynamically imported). Publish fan-out, cross-node
-action dedupe and cross-node session resume then work behind a
-load balancer; see `docs/multi-node.md`. Without stores, behaviour
-is the single-process original, unchanged.
-
-Limits, honestly: every action recomputes every subscription
-(fine for small state, not a query planner); live handlers that
-throw keep their last state until the next publish; app state is
-not replicated between nodes (handlers must share a database);
-the Redis adapter is unit-tested against a mocked client —
-UNVERIFIED against a live Redis.
+Limits, honestly: single-process, in-memory sessions/idempotency
+(no cross-instance fan-out); every action recomputes every
+subscription (fine for small state, not a query planner); live
+handlers that throw keep their last state until the next publish.
