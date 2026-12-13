@@ -1,0 +1,95 @@
+{
+  "generatedAt": "2026-12-13T10:54:50.807Z",
+  "node": "v24.22.1",
+  "workload": {
+    "tasks": 100,
+    "readers": 5,
+    "mutations": 60,
+    "bulkMutations": 10,
+    "pollIntervalMs": 500,
+    "note": "Loopback, payload bytes only (headers/framing/TLS/compression excluded). Latency = mutation start to reader 0 observing the new revision (= stale time)."
+  },
+  "transports": {
+    "restless": {
+      "status": "unavailable",
+      "error": "Cannot find module '/home/hatch/workspace/restless-d/packages/server/dist/src/index.js' imported from /home/hatch/workspace/restless-d/bench/restless-app.mjs",
+      "note": "Core packages not built/merged yet. Run npm install && npm run build, then npm run bench."
+    },
+    "rest-polling": {
+      "status": "ok",
+      "main": {
+        "mutations": 60,
+        "readerPayloadBytes": 447468,
+        "bytesPerMutationPerReader": 1491.6,
+        "updateLatencyMs": {
+          "n": 60,
+          "median": 254,
+          "p95": 492,
+          "mean": 253.3
+        }
+      },
+      "bulk": {
+        "mutations": 10,
+        "readerPayloadBytes": 64925,
+        "bytesPerMutationPerReader": 1298.5,
+        "updateLatencyMs": {
+          "n": 10,
+          "median": 277,
+          "p95": 452,
+          "mean": 258.2
+        }
+      },
+      "idle": {
+        "durationMs": 1500,
+        "readerPayloadBytes": 168805,
+        "bytesPerSecondPerReader": 22507.3
+      },
+      "reconnect": {
+        "recoveryMs": 1,
+        "readerBytesDuringRecovery": 12986,
+        "missedMutations": 5
+      }
+    },
+    "rest-ws-full": {
+      "status": "ok",
+      "main": {
+        "mutations": 60,
+        "readerPayloadBytes": 3635425,
+        "bytesPerMutationPerReader": 12118.1,
+        "updateLatencyMs": {
+          "n": 60,
+          "median": 4,
+          "p95": 53,
+          "mean": 8.7
+        }
+      },
+      "bulk": {
+        "mutations": 10,
+        "readerPayloadBytes": 650450,
+        "bytesPerMutationPerReader": 13009,
+        "updateLatencyMs": {
+          "n": 10,
+          "median": 4,
+          "p95": 19,
+          "mean": 7.4
+        }
+      },
+      "idle": {
+        "durationMs": 1500,
+        "readerPayloadBytes": 0,
+        "bytesPerSecondPerReader": 0
+      },
+      "reconnect": {
+        "recoveryMs": 2,
+        "readerBytesDuringRecovery": 13010,
+        "missedMutations": 5
+      }
+    }
+  },
+  "appCodeLines": {
+    "restless": 71,
+    "rest-polling": 77,
+    "rest-ws-full": 69,
+    "note": "Non-empty, non-comment lines of each bench implementation, transport plumbing included."
+  }
+}
