@@ -86,7 +86,7 @@ client renders from the CDN copy, then catches up by diff. See
 
 Protocol details: [SPEC.md](SPEC.md). Design and failure modes:
 [docs/architecture.md](docs/architecture.md). Using Restless from other
-languages (raw frames today, SDK roadmap): [docs/languages/](docs/languages/README.md).
+languages (Go + Python SDKs published, raw frames for the rest): [docs/languages/](docs/languages/README.md).
 
 ## Benchmark
 

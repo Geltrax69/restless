@@ -2,31 +2,130 @@
 
 ## How to add it today
 
-There is **no Python SDK yet**. The roadmap coordinate is
-`restless-client` on PyPI — a proposed name, **not published**; do not
-add it to `requirements.txt` expecting it to resolve:
+There **is** a Python SDK now:
+[GeltraxGT/restless-python](https://github.com/GeltraxGT/restless-python),
+implemented from `SPEC.md` + this page alone (the stranger test — not
+ported from the TypeScript client) and proven end-to-end against the
+reference demo server: piggybacked subscribe + snapshot, live diffs on a
+second client, action ack, ping, disconnect → resume replay, and
+offline-outbox flush exactly-once. Python 3.12+, **standard library
+only, zero dependencies** — the RFC 6455 WebSocket client (handshake,
+client masking, ping/pong, fragmentation reassembly) is in-tree. The
+distribution name is `restless-client`; the import package is
+`restless_client`.
+
+**Not on PyPI yet** — install from git, or run from a checkout:
 
 ```bash
-# ROADMAP — not published, will not resolve today:
-pip install restless-client
+pip install git+https://github.com/GeltraxGT/restless-python
+# or, from a clone, no install at all:
+PYTHONPATH=src python3 your_app.py
 ```
 
-What works today is raw frames, and Python's standard library is enough:
-`socket`/`ssl` for the WebSocket, `json` for frames. The complete client
-below is standard-library only — no `pip install` at all. (If you already
+Do not `pip install restless-client` expecting this SDK — that PyPI
+name is not ours and is not published by this project.
+
+### Executed example
+
+Run against the reference demo server (`npm run demo` in this repo,
+token `demo`, fresh board) with the SDK above. This exact script was
+executed; the output below it is real, not illustrative:
+
+```python
+import time
+
+from restless_client import RestlessClient
+
+boards = []
+client = RestlessClient("ws://127.0.0.1:4731/restless", token="demo")
+# Register before connect(): the subscription piggybacks in hello.
+client.live("tasks", {}, boards.append)
+print("resumed:", client.connect())          # False first time
+
+while not boards:                            # wait for the snapshot
+    time.sleep(0.02)
+print("snapshot:", boards[-1]["count"], "tasks,", boards[-1]["open"], "open")
+
+result = client.call("create", {"title": "Ship it"}, timeout=5)
+print("ack:", result["task"]["id"], result["task"]["title"])
+while boards[-1]["count"] != 7:              # diff lands in the callback
+    time.sleep(0.02)
+print("after diff:", boards[-1]["count"], "tasks,", boards[-1]["open"], "open")
+print("ping ok:", client.ping() >= 0)
+
+client.disconnect()
+fut = client.call("toggle", {"id": "t2"}, wait=False)   # offline outbox
+print("queued offline:", len(client.outbox))
+print("resumed:", client.connect())          # resume replay + flush
+print("offline ack:", fut.result(timeout=5)["task"]["id"],
+      "done =", fut.result(timeout=5)["task"]["done"])
+client.close()
+```
+
+```text
+resumed: False
+snapshot: 6 tasks, 5 open
+ack: t7 Ship it
+after diff: 7 tasks, 6 open
+ping ok: True
+queued offline: 1
+resumed: True
+offline ack: t2 done = True
+```
+
+The SDK repo's own `examples/demo.py` covers the two-client flow
+(second-client live diff, resume replay of a missed create, offline
+flush exactly-once) and prints `PASS` lines ending in `ALL PASS`.
+
+### API and status
+
+| Piece | Status |
+|---|---|
+| `RestlessClient(url, token=…)` + `connect()` → `resumed: bool` | ✅ published proof |
+| `live(query, args, callback)` → `Subscription` (`.state`, `.unsubscribe()`); may be called before `connect()` (piggybacked) | ✅ published proof |
+| `call(name, args, timeout=…, wait=True)` → ack result; `wait=False` → `Future`; server errors raise `RestlessError` (`.code`, `.message`) | ✅ published proof |
+| Offline outbox: calls while disconnected queue FIFO, flush on reconnect with unchanged ids/idempotency keys | ✅ published proof |
+| Resume: `sessionId` + `lastSeq` + `resumeToken`, missed frames replay after welcome, else fresh re-snapshot | ✅ published proof |
+| `ping()` → round-trip seconds; `disconnect()` keeps session/subs/outbox; `close()` | ✅ published proof |
+| Negotiates `piggyback` + `batch` + `compression: "zlib"` + `bulkSnapshot`; handles `batch`/`compressed` frames, snapshot-replaces-replica any time | ✅ published proof (compressed frames unit-tested, not observed live — see limits) |
+| PyPI release (`pip install restless-client`) | 🗺 roadmap — install from git for now |
+
+Callbacks run on a background reader thread with a deep copy of the
+replica; exceptions in a callback are captured to `client.errors` /
+`on_error` and never kill the reader.
+
+### Honest limits
+
+- **No optimistic overlay, no HTTP bootstrap, no edge boot
+  (`bootSeq`)** — replicas render only authoritative server state.
+- **In-memory outbox only** — a process restart loses queued actions
+  (their futures with it); nothing is disk-persisted.
+- **No automatic reconnect** — after `disconnect()` or a drop, call
+  `connect()` again to resume; backoff policy is the caller's.
+- **Synchronous API only** — no `asyncio` variant; `call()` blocks the
+  calling thread (`wait=False` + `Future` is the escape hatch).
+- **`wss://` is code-complete but UNVERIFIED** against a TLS server
+  (verified over plain `ws://` on loopback only); certificate
+  verification stays on by default.
+- **Compressed frames are unit-tested, not observed live** — the demo
+  server negotiated zlib and sent `batch` frames in E2E, but no frame
+  crossed the 1024-byte compression threshold in the test flow.
+- **Not on PyPI yet** (above), and no per-call retry timer: a call
+  whose ack never arrives blocks until its `timeout`.
+
+Stranger-test result: **no blocking spec gaps** — the client passed
+E2E against the reference server on the first run; the ambiguities hit
+and the assumptions taken are recorded in the SDK repo's
+`SPEC-GAPS.md`.
+
+Raw frames remain a supported path, and Python's standard library is
+enough: `socket`/`ssl` for the WebSocket, `json` for frames. The
+complete minimal client below is what the SDK wraps. (If you already
 use the third-party [`websockets`](https://websockets.readthedocs.io/)
 package, it replaces the `_WS` class below with `websockets.connect()`
 and `await ws.send/recv`; the frame handling is identical. That variant
 is illustrative here — the stdlib version is the one verified, see
 [verification status](README.md#snippet-verification-status).)
-
-```python
-# planned SDK syntax (roadmap, does not exist yet — will not import):
-#   from restless_client import RestlessClient
-#   client = RestlessClient("wss://example.com/restless", token=token)
-#   client.live("tasks", {}, render)
-#   await client.call("create", {"title": "Ship it"})
-```
 
 ## The whole client (raw frames, stdlib only)
 
@@ -273,14 +372,14 @@ while queued not in c.results:
     c.pump()                              # replayed frames, then diff + ack
 ```
 
-Operation by operation, raw frame vs planned SDK:
+Operation by operation, raw frame vs the SDK:
 
-| Operation | Today (raw, above) | Planned SDK (roadmap) |
+| Operation | Raw (above) | SDK (`restless_client`) |
 |---|---|---|
-| Connect/auth | `c.connect()` sends `{"type":"hello","protocol":1,"token":…,"capabilities":{}}` | `RestlessClient(url, token=…)` + `await client.connect()` |
+| Connect/auth | `c.connect()` sends `{"type":"hello","protocol":1,"token":…,"capabilities":{}}` | `RestlessClient(url, token=…)` + `client.connect()` → `resumed` |
 | Subscribe | `c.subscribe("s1", "tasks", {})` | `client.live("tasks", {}, render)` |
 | Snapshot/diff | `c.pump()` applies `snapshot`/`diff` to `c.replicas["s1"]` | callback receives each new replica |
-| Action | `aid = c.call("create", {...})`, result in `c.results[aid]` | `await client.call("create", {...})` |
+| Action | `aid = c.call("create", {...})`, result in `c.results[aid]` | `client.call("create", {...}, timeout=5)` (blocking; `wait=False` → `Future`) |
 | Offline queue | `call()` while disconnected appends to `c.outbox` | built in |
 | Resume | `connect()` re-hellos with `sessionId`/`lastSeq`/`resumeToken` | built in |
 
@@ -309,9 +408,11 @@ Then script the task-board flow above against a running server and
 assert on the replica, on `resumed is True` after a drop, and on
 idempotency: send the same action frame twice with one
 `idempotencyKey` and check the board gains one task while both acks
-carry the same result. When the conformance vectors land (PR #35, not
-on `main` yet), feed their patch cases to `apply_patch` and their frame
-cases to your parser — that is the cross-language contract.
+carry the same result. The conformance vectors in `conformance/vectors/` test **servers**
+over raw frames — there is no client target in that harness — so a
+Python client is verified by E2E against the reference server instead
+(as the SDK is); feed the vectors' patch cases to `apply_patch` for
+the cross-language patch contract.
 
 ## Pitfalls
 
