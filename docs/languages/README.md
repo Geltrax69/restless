@@ -12,7 +12,7 @@ with an honest line between **what exists today** and **what is roadmap**.
 | Language | Today | Roadmap (not available yet) |
 |---|---|---|
 | [Node / TypeScript](node-typescript.md) | Real packages `@geltraxgt/restless-{protocol,client,server,edge,blob,bridge,cli}` in this repo. **Not on npm yet** — publish-ready, first publish is the owner's step ([RELEASING.md](../../RELEASING.md), issue #29). Vendor or git-depend until then. | npm install once published |
-| [Python](python.md) | Raw frames, standard library only (snippet in the doc is complete and runnable). | `restless-client` on PyPI — proposed name, **not published** |
+| [Python](python.md) | SDK: [GeltraxGT/restless-python](https://github.com/GeltraxGT/restless-python) (stdlib only, zero dependencies), E2E-proven vs reference server; install from git (`pip install git+https://github.com/GeltraxGT/restless-python`). Raw frames also documented. | `restless-client` on PyPI — **not published yet** |
 | [Go](go.md) | SDK: [GeltraxGT/restless-go](https://github.com/GeltraxGT/restless-go) (coder/websocket), E2E-proven vs reference server; raw frames also documented. | `go get github.com/GeltraxGT/restless-go` |
 | [Rust](rust.md) | Raw frames over `tokio-tungstenite` + `serde_json`. | `restless-client` crate on crates.io — proposed name, **not published** |
 | [Java](java.md) | Raw frames over `java.net.http.WebSocket` (JDK 11+ stdlib) + Jackson for JSON. | `dev.geltraxgt:restless-client` on Maven Central — proposed coordinates, **not published** |
@@ -136,22 +136,20 @@ await client.connect();
 await client.call('create', { title: 'Ship it' });    // queues offline, deduped
 ```
 
-In Python, raw frames, standard library only (full client in
-[python.md](python.md)):
+In Python, with the SDK ([restless-python](https://github.com/GeltraxGT/restless-python),
+stdlib only; executed example with real output in [python.md](python.md)):
 
 ```python
-c = Restless("ws://127.0.0.1:4731/restless", token="demo")
-c.connect()                              # hello/auth -> welcome
-c.subscribe("s1", "tasks", {})
-c.pump()                                 # snapshot -> c.replicas["s1"]
-aid = c.call("create", {"title": "Ship it"})
-while aid not in c.results:
-    c.pump()                             # diff (patch applied) + ack
-c.disconnect()
-queued = c.call("toggle", {"id": "t2"})  # offline -> outbox
-c.connect()                              # resume + flush, key unchanged
-while queued not in c.results:
-    c.pump()
+from restless_client import RestlessClient
+
+client = RestlessClient("ws://127.0.0.1:4731/restless", token="demo")
+client.live("tasks", {}, render)         # snapshot, then diffs; piggybacked
+client.connect()                         # hello/auth -> welcome
+client.call("create", {"title": "Ship it"}, timeout=5)
+client.disconnect()
+fut = client.call("toggle", {"id": "t2"}, wait=False)  # offline outbox
+client.connect()                         # resume replay + flush, key unchanged
+fut.result(timeout=5)
 ```
 
 In Go, raw frames over gorilla/websocket (full client in [go.md](go.md)):
@@ -211,6 +209,10 @@ Stated plainly, per snippet, as of this writing:
   respectively, and against the wire frames above — but treat them as
   starting points to compile-check in your own project, not as verified
   code. Each doc repeats this label where it applies.
-- **Planned SDK blocks** in every doc are syntax sketches for SDKs that
-  do not exist yet. They are labelled as such and will not compile or
-  resolve today.
+- **Planned SDK blocks** in the Rust, Java, and C/C++ docs are syntax
+  sketches for SDKs that do not exist yet. They are labelled as such
+  and will not compile or resolve today. (The Go and Python SDKs are
+  real: [restless-go](https://github.com/GeltraxGT/restless-go) and
+  [restless-python](https://github.com/GeltraxGT/restless-python), each
+  E2E-proven against the reference server; the Python example in
+  [python.md](python.md) was executed with its real output pasted.)
