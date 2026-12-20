@@ -209,8 +209,8 @@ test("idempotency: duplicate key returns original result, handler runs once", as
   });
 });
 
-test("resume: replay buffered diffs after disconnect", async () => {
-  const { server, state } = taskServer();
+test("resume: replay buffered diffs after disconnect (legacy id-only resume)", async () => {
+  const { server, state } = taskServer({ allowLegacyIdResume: true });
   await withServer(server, async (url) => {
     const first = new Raw(url);
     await first.open();
@@ -244,7 +244,7 @@ test("resume: replay buffered diffs after disconnect", async () => {
 });
 
 test("resume impossible when ring buffer no longer covers lastSeq", async () => {
-  const { server, state } = taskServer({ resumeBufferSize: 1 });
+  const { server, state } = taskServer({ resumeBufferSize: 1, allowLegacyIdResume: true });
   await withServer(server, async (url) => {
     const first = new Raw(url);
     await first.open();
@@ -269,6 +269,91 @@ test("resume impossible when ring buffer no longer covers lastSeq", async () => 
     const snap2 = await second.waitFor((f) => f.type === "snapshot");
     assert.deepStrictEqual(snap2.type === "snapshot" && snap2.data, state.tasks);
     second.close();
+  });
+});
+
+/** Open a session with an extended hello (so welcome carries resumeToken) and subscribe. */
+async function openSession(url: string, extra: Record<string, unknown> = {}) {
+  const raw = new Raw(url);
+  await raw.open();
+  const welcome = await raw.hello({ capabilities: {}, ...extra });
+  assert.strictEqual(welcome.type, "welcome");
+  const w = welcome as Extract<ServerFrame, { type: "welcome" }>;
+  raw.send({ type: "subscribe", id: "s1", query: "tasks", args: {} });
+  const snap = await raw.waitFor((f) => f.type === "snapshot");
+  return { raw, sessionId: w.sessionId, resumeToken: w.resumeToken as string, lastSeq: (snap as { seq: number }).seq };
+}
+
+test("resume with the right resumeToken replays missed diffs", async () => {
+  const { server, state } = taskServer();
+  await withServer(server, async (url) => {
+    const v = await openSession(url);
+    assert.ok(v.resumeToken, "extended welcome carries resumeToken");
+    v.raw.close();
+    await new Promise((r) => setTimeout(r, 50));
+    state.tasks.push({ id: 1, title: "away", done: false });
+    await server.publish();
+    const again = new Raw(url);
+    await again.open();
+    const w = await again.hello({ sessionId: v.sessionId, lastSeq: v.lastSeq, resumeToken: v.resumeToken, capabilities: {} });
+    assert.strictEqual(w.type === "welcome" && w.resumed, true);
+    await again.waitFor((f) => f.type === "diff", "replayed diff");
+    again.close();
+  });
+});
+
+test("security: sessionId alone cannot take over a session", async () => {
+  const { server, state } = taskServer();
+  await withServer(server, async (url) => {
+    const victim = await openSession(url);
+    state.tasks.push({ id: 1, title: "private", done: false });
+    await server.publish();
+    await victim.raw.waitFor((f) => f.type === "diff");
+
+    const attacker = new Raw(url);
+    await attacker.open();
+    const w = await attacker.hello({ sessionId: victim.sessionId, lastSeq: 0 });
+    assert.strictEqual(w.type === "welcome" && w.resumed, false);
+    assert.notStrictEqual(w.type === "welcome" && w.sessionId, victim.sessionId);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(!attacker.frames.some((f) => f.type === "diff" || f.type === "snapshot"), "no replay to attacker");
+    // Victim keeps its socket and keeps receiving updates.
+    state.tasks.push({ id: 2, title: "still mine", done: false });
+    await server.publish();
+    await victim.raw.waitFor((f) => f.type === "diff" && f.seq > victim.lastSeq + 1, "victim still live");
+    attacker.close();
+    victim.raw.close();
+  });
+});
+
+test("security: a wrong resumeToken gets a fresh session", async () => {
+  const { server } = taskServer();
+  await withServer(server, async (url) => {
+    const victim = await openSession(url);
+    victim.raw.close();
+    await new Promise((r) => setTimeout(r, 50));
+    const attacker = new Raw(url);
+    await attacker.open();
+    const w = await attacker.hello({ sessionId: victim.sessionId, lastSeq: victim.lastSeq, resumeToken: "x".repeat(36), capabilities: {} });
+    // sessionId and token point at different sessions (token unknown): fresh, not resumed.
+    assert.ok(w.type === "error" || (w.type === "welcome" && w.resumed === false && w.sessionId !== victim.sessionId));
+    attacker.close();
+  });
+});
+
+test("security: the right token but a different user gets a fresh session", async () => {
+  const users: Record<string, { id: string }> = { a: { id: "alice" }, b: { id: "bob" } };
+  const { server } = taskServer({ auth: (t) => (t ? users[t] : null) });
+  await withServer(server, async (url) => {
+    const alice = await openSession(url, { token: "a" });
+    alice.raw.close();
+    await new Promise((r) => setTimeout(r, 50));
+    const bob = new Raw(url);
+    await bob.open();
+    const w = await bob.hello({ token: "b", sessionId: alice.sessionId, lastSeq: alice.lastSeq, resumeToken: alice.resumeToken, capabilities: {} });
+    assert.strictEqual(w.type === "welcome" && w.resumed, false);
+    assert.notStrictEqual(w.type === "welcome" && w.sessionId, alice.sessionId);
+    bob.close();
   });
 });
 

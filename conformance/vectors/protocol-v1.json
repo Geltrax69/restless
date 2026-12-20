@@ -1112,7 +1112,8 @@
             "frame": {
               "protocol": 1,
               "token": "good-token",
-              "type": "hello"
+              "type": "hello",
+              "capabilities": {}
             }
           }
         },
@@ -1126,7 +1127,187 @@
                 "$nonEmpty": true,
                 "$type": "string"
               },
+              "type": "welcome",
+              "resumeToken": {
+                "$capture": "resumeToken",
+                "$nonEmpty": true,
+                "$type": "string"
+              }
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "data": {
+                "$capture": "snapData"
+              },
+              "id": "s1",
+              "seq": {
+                "$capture": "lastSeq",
+                "$type": "number"
+              },
+              "type": "snapshot"
+            }
+          }
+        },
+        {
+          "disconnect": "c1"
+        },
+        {
+          "connect": "c2"
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
               "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "resume-replay-1",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "id": "a1",
+              "result": {
+                "count": 1
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "disconnect": "c2"
+        },
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "lastSeq": "$lastSeq",
+              "protocol": 1,
+              "sessionId": "$sessionId",
+              "token": "good-token",
+              "type": "hello",
+              "resumeToken": "$resumeToken"
+            }
+          }
+        },
+        {
+          "expectSet": {
+            "conn": "c1",
+            "frames": [
+              {
+                "resumed": true,
+                "seq": {
+                  "$gtRef": "lastSeq"
+                },
+                "sessionId": {
+                  "$ref": "sessionId"
+                },
+                "type": "welcome"
+              },
+              {
+                "id": "s1",
+                "patch": {
+                  "$capture": "patch",
+                  "$nonEmpty": true,
+                  "$type": "array"
+                },
+                "seq": {
+                  "$gtRef": "lastSeq"
+                },
+                "type": "diff"
+              }
+            ]
+          }
+        },
+        {
+          "assertPatch": {
+            "from": "$snapData",
+            "patch": "$patch",
+            "to": {
+              "count": 1,
+              "items": [
+                "item-1"
+              ]
+            }
+          }
+        }
+      ],
+      "title": "Disconnect, mutate, reconnect with sessionId+lastSeq: resumed welcome plus replayed diff, no fresh snapshot needed (resume needs the resumeToken from the extended welcome)"
+    },
+    {
+      "id": "resume-requires-token",
+      "spec": "SPEC.md: Resume",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello",
+              "capabilities": {}
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "resumed": false,
+              "sessionId": {
+                "$capture": "sessionId",
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "type": "welcome",
+              "resumeToken": {
+                "$capture": "resumeToken",
+                "$nonEmpty": true,
+                "$type": "string"
+              }
             }
           }
         },
@@ -1224,48 +1405,16 @@
           }
         },
         {
-          "expectSet": {
+          "expect": {
             "conn": "c1",
-            "frames": [
-              {
-                "resumed": true,
-                "seq": {
-                  "$gtRef": "lastSeq"
-                },
-                "sessionId": {
-                  "$ref": "sessionId"
-                },
-                "type": "welcome"
-              },
-              {
-                "id": "s1",
-                "patch": {
-                  "$capture": "patch",
-                  "$nonEmpty": true,
-                  "$type": "array"
-                },
-                "seq": {
-                  "$gtRef": "lastSeq"
-                },
-                "type": "diff"
-              }
-            ]
-          }
-        },
-        {
-          "assertPatch": {
-            "from": "$snapData",
-            "patch": "$patch",
-            "to": {
-              "count": 1,
-              "items": [
-                "item-1"
-              ]
+            "frame": {
+              "resumed": false,
+              "type": "welcome"
             }
           }
         }
       ],
-      "title": "Disconnect, mutate, reconnect with sessionId+lastSeq: resumed welcome plus replayed diff, no fresh snapshot needed"
+      "title": "A hello with sessionId but no resumeToken never resumes: fresh session, nothing replayed"
     },
     {
       "id": "resume-unknown-session",

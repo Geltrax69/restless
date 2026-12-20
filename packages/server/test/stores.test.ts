@@ -278,7 +278,7 @@ test("shared session: resume on node B replays diffs buffered while disconnected
   let clientB: Raw | undefined;
   try {
     await clientA.open();
-    const welcome = (await clientA.hello()) as { sessionId: string; seq: number };
+    const welcome = (await clientA.hello({ capabilities: {} })) as { sessionId: string; seq: number; resumeToken: string };
     clientA.send({ type: "subscribe", id: "s1", query: "tasks", args: {} });
     const snap = (await clientA.waitFor((f) => f.type === "snapshot", "snapshot")) as {
       seq: number;
@@ -302,6 +302,7 @@ test("shared session: resume on node B replays diffs buffered while disconnected
     const welcomeB = (await clientB.hello({
       sessionId: welcome.sessionId,
       lastSeq: snap.seq,
+      resumeToken: welcome.resumeToken,
     })) as { sessionId: string; seq: number; resumed: boolean };
     assert.equal(welcomeB.sessionId, welcome.sessionId);
     assert.equal(welcomeB.resumed, true);

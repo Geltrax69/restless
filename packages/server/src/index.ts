@@ -253,6 +253,13 @@ export interface RestlessServerOptions {
   idempotencyCacheSize?: number;
   /** How long a disconnected session is kept for resume. Default 10 min. */
   sessionTtlMs?: number;
+  /**
+   * Allow resuming with `sessionId` alone (no `resumeToken`). Default
+   * false: a sessionId is not a secret (apps often expose it), so
+   * id-only resume lets anyone who learns it take the session over.
+   * Enable only for trusted legacy clients that never send a token.
+   */
+  allowLegacyIdResume?: boolean;
   /** bufferedAmount above which diffs coalesce. Default 1 MiB. */
   backpressureBytes?: number;
   /** bufferedAmount above which the socket is closed (1013). Default 16 MiB. */
@@ -451,6 +458,7 @@ export class RestlessServer {
   private readonly resumeBufferSize: number;
   private readonly idempotencyCacheSize: number;
   private readonly sessionTtlMs: number;
+  private readonly allowLegacyIdResume: boolean;
   private readonly backpressureBytes: number;
   private readonly hardBackpressureBytes: number;
   private readonly coalesceMaxMs: number;
@@ -493,6 +501,7 @@ export class RestlessServer {
     this.resumeBufferSize = options.resumeBufferSize ?? 1000;
     this.idempotencyCacheSize = options.idempotencyCacheSize ?? 1000;
     this.sessionTtlMs = options.sessionTtlMs ?? 10 * 60 * 1000;
+    this.allowLegacyIdResume = options.allowLegacyIdResume ?? false;
     this.backpressureBytes = options.backpressureBytes ?? 1024 * 1024;
     this.hardBackpressureBytes = options.hardBackpressureBytes ?? 16 * 1024 * 1024;
     this.coalesceMaxMs = options.coalesceMaxMs ?? 1000;
@@ -1605,6 +1614,11 @@ export class RestlessServer {
         this.storeError(e, "session.get");
       }
     }
+    // Security: a resume must prove it owns the session (resumeToken,
+    // compared in constant time) and must be the same user. Otherwise
+    // it silently becomes a fresh session — the old session is left
+    // untouched (its socket is not closed, its buffer is not replayed).
+    if (existing && !this.mayResume(existing, frame.resumeToken, user)) existing = undefined;
     if (existing && typeof frame.lastSeq === "number" && frame.lastSeq <= existing.seq) {
       const oldest = existing.buffer.length > 0 ? (existing.buffer[0] as { seq: number }).seq : existing.seq + 1;
       if (frame.lastSeq >= oldest - 1) {
@@ -2194,6 +2208,17 @@ export class RestlessServer {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
   }
 
+  private mayResume(existing: Session, token: string | undefined, user: unknown): boolean {
+    if (token === undefined) {
+      if (!this.allowLegacyIdResume) return false;
+    } else {
+      const a = Buffer.from(token);
+      const b = Buffer.from(existing.resumeToken);
+      if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
+    }
+    return deepEqual(userKey(existing.user), userKey(user));
+  }
+
   private scheduleExpiry(session: Session): void {
     if (session.expiryTimer) clearTimeout(session.expiryTimer);
     session.expiryTimer = setTimeout(() => {
@@ -2279,4 +2304,14 @@ export function fastifyAdapter(server: RestlessServer, path?: string): FastifyPl
     }
     return Promise.resolve();
   };
+}
+
+/** Stable identity of an auth result for resume checks: id, else sub, else the whole value. */
+function userKey(user: unknown): unknown {
+  if (user && typeof user === "object") {
+    const u = user as { id?: unknown; sub?: unknown };
+    if (u.id !== undefined) return u.id;
+    if (u.sub !== undefined) return u.sub;
+  }
+  return user ?? null;
 }

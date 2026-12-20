@@ -572,8 +572,20 @@ stamped and buffered the same way, so they replay on resume. On
 reconnect the client sends `hello` with its previous `sessionId`
 (and/or the `resumeToken` from its last welcome) and the highest
 `seq` it applied as `lastSeq`. Auth runs again on every hello,
-including resumes; the resumed session's user is replaced with
-the newly authenticated one.
+including resumes.
+
+**Resume requires proof of ownership.** A `sessionId` is not a
+secret (applications commonly show it to other users), so the
+server resumes a session only when the hello carries that
+session's `resumeToken` (compared in constant time) **and** the
+newly authenticated user has the same identity as the session's
+user (`user.id`, else `user.sub`, else the whole auth value).
+Otherwise the hello gets a fresh session; the old session is not
+touched — its socket stays open and nothing from its buffer is
+sent. A plain (non-extended) hello never receives a
+`resumeToken`, so plain clients cannot resume unless the server
+opts in with `allowLegacyIdResume: true` (insecure: anyone who
+learns a `sessionId` can take that session over).
 
 Resume succeeds iff the session is found **and** `lastSeq` is a
 number with `oldestBufferedSeq - 1 <= lastSeq <= sessionSeq`
@@ -587,8 +599,8 @@ ones, `welcome.resumed: false`, and the client re-subscribes
 for fresh snapshots. `sessionId` and `resumeToken` may be sent
 together or alone; if both are sent and identify different
 sessions the hello is rejected (`bad_request`, close 4400). A
-`resumeToken` that matches nothing is ignored when `sessionId`
-matches a session.
+`resumeToken` that matches nothing, or a `sessionId` sent without
+its `resumeToken`, produces a fresh session (see above).
 
 On a successful resume the wire order is: **`welcome` first**
 (`resumed: true`, `welcome.seq` = the session's current highest
